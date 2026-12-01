@@ -53,7 +53,7 @@ def run(cmd: list[str], *, env: dict[str, str] | None = None) -> None:
 
 def data_arg(src: str, dst: str) -> str:
     sep = ";" if os.name == "nt" else ":"
-    return f"{src}{sep}{dst}"
+    return f"{(ROOT / src).resolve()}{sep}{dst}"
 
 
 def current_machine() -> str:
@@ -261,12 +261,13 @@ def build_binary(
         "--hidden-import",
         "_sqlite3",
         "--add-data",
-        data_arg("station_edition/light_rid", "station_edition/light_rid"),
+        data_arg("station_edition/light_rid/*.py", "station_edition/light_rid"),
         "--add-data",
-        data_arg(
-            "station_edition/light_rid/resources/rid_model.json",
-            "station_edition/light_rid/resources",
-        ),
+        data_arg("station_edition/light_rid/assets", "station_edition/light_rid/assets"),
+        "--add-data",
+        data_arg("station_edition/light_rid/resources", "station_edition/light_rid/resources"),
+        "--add-data",
+        data_arg("EULA.md", "."),
         "--add-data",
         data_arg("rid_build_info.json", "."),
         "--distpath",

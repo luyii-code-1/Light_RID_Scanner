@@ -1204,7 +1204,6 @@ function uasIdText(e){
   return s ? s : '-';
 }
 function displaySnText(e){
-  if(firmwareTypeKey(e) === 'old') return '-';
   var s = String((e && e.sn) || '').trim();
   return s ? s : '-';
 }
@@ -1396,28 +1395,13 @@ async function ensureTrackLoaded(sn, force, opts){
     syncTrackLoadingUi();
   }
 }
-function replaceLatestDroneRow(item){
-  item = (item && typeof item === 'object') ? item : null;
-  if(!item) return null;
-  var sn = String(item.sn || '');
-  if(!sn) return null;
-  droneDetailCache[sn] = Object.assign({}, droneDetailCache[sn] || {}, item);
-  latestDroneMap[sn] = item;
-  var replaced = false;
-  for(var i=0;i<latestDroneRows.length;i++){
-    if(String((latestDroneRows[i] && latestDroneRows[i].sn) || '') === sn){
-      latestDroneRows[i] = item;
-      replaced = true;
-      break;
-    }
-  }
-  if(!replaced) latestDroneRows.push(item);
-  return item;
+function currentDroneDetail(sn){
+  var row = latestDroneMap[sn];
+  return row ? Object.assign({}, droneDetailCache[sn], row) : null;
 }
 function mergeDroneDetailPayload(sn, data){
-  sn = String(sn || '');
-  data = (data && typeof data === 'object') ? data : {};
-  var item = replaceLatestDroneRow(data.item || latestDroneMap[sn]);
+  if(!latestDroneMap[sn] || !data || !data.item || data.item.sn !== sn) return null;
+  droneDetailCache[sn] = data.item;
   if(hasTrackPayload(data)){
     var cacheEntry = mergeTrackCachePayload(data);
     trackCache[sn] = cacheEntry;
@@ -1430,7 +1414,7 @@ function mergeDroneDetailPayload(sn, data){
       operator: Number(cacheEntry.operator.length || 0)
     };
   }
-  return item;
+  return currentDroneDetail(sn);
 }
 function fetchDroneDetail(sn, opts){
   sn = String(sn || '');
@@ -1441,38 +1425,33 @@ function fetchDroneDetail(sn, opts){
   if(opts.interactive && typeof window.beginAsyncTask === 'function'){
     taskId = window.beginAsyncTask(opts.title || '\u8be6\u60c5', opts.detail || ('\u6b63\u5728\u8bfb\u53d6\u8be6\u60c5: ' + sn));
   }
-  trackLoading[sn] = true;
   var promise = getJson(droneDetailFetchUrl(sn, opts.limit || TRACK_HISTORY_FETCH_LIMIT, !!opts.includeTracks)).then(function(data){
-    var item = mergeDroneDetailPayload(sn, data);
-    if(typeof renderDroneTable === 'function') renderDroneTable(Array.isArray(latestDroneRows) ? latestDroneRows : []);
-    if(!replaySyncPaused && typeof updateMap === 'function') updateMap(Array.isArray(latestDroneRows) ? latestDroneRows : []);
+    var item = droneDetailLoading[sn] === promise ? mergeDroneDetailPayload(sn, data) : null;
     if(taskId && typeof window.finishAsyncTask === 'function') window.finishAsyncTask(taskId, true, '\u8be6\u60c5\u5df2\u5237\u65b0');
     return item;
   }).catch(function(err){
     if(taskId && typeof window.finishAsyncTask === 'function') window.finishAsyncTask(taskId, false, (err && err.message) ? err.message : err);
     throw err;
   }).finally(function(){
-    delete droneDetailLoading[sn];
-    delete trackLoading[sn];
-    syncTrackLoadingUi();
+    if(droneDetailLoading[sn] === promise) delete droneDetailLoading[sn];
   });
   droneDetailLoading[sn] = promise;
-  syncTrackLoadingUi();
   return promise;
 }
 function openDroneDetail(sn, opts){
   sn = String(sn || '');
   if(!sn) return;
   opts = (opts && typeof opts === 'object') ? opts : {};
-  var fallback = droneDetailCache[sn] || latestDroneMap[sn] || null;
+  activeInfoSn = sn;
+  var fallback = currentDroneDetail(sn);
   if(fallback && opts.showFallback !== false) showDroneInfoCard(fallback);
   fetchDroneDetail(sn, {interactive:true, title:opts.title || '\u8be6\u60c5', detail:opts.detail || '\u6b63\u5728\u8bfb\u53d6\u8be6\u60c5...', limit:opts.limit}).then(function(item){
-    item = item || latestDroneMap[sn] || fallback;
-    if(item){
+    if(activeInfoSn === sn && item){
       showDroneInfoCard(item);
       if(opts.focusMap !== false) focusEntryOnMap(item, 16);
     }
   }).catch(function(err){
+    if(activeInfoSn !== sn) return;
     showBanner('\u8be6\u60c5\u8bfb\u53d6\u5931\u8d25: ' + ((err && err.message) ? err.message : err), 'warn', 3600);
   });
 }
@@ -1758,9 +1737,9 @@ function refreshActiveInfoCard(rows){
   var body = qs('info-card-body');
   var sn = String(activeInfoSn || '');
   if(!modal || !body || !sn || !modal.classList.contains('show')) return;
-  var liveRow = findDisplayRowBySn(rows, sn) || latestDroneMap[sn] || null;
-  var row = droneDetailCache[sn] ? Object.assign({}, droneDetailCache[sn], liveRow || {}) : liveRow;
-  if(!row) return;
+  var liveRow = findDisplayRowBySn(rows, sn);
+  if(!liveRow){ hideInfoCard(); return; }
+  var row = Object.assign({}, droneDetailCache[sn], liveRow);
   var oldScroll = body.scrollTop;
   body.innerHTML = stripUnsafeHtml(buildInfoHtml(row));
   body.scrollTop = oldScroll;
@@ -2250,6 +2229,7 @@ function noteWsSample(data){
 function stopWsPing(){
   if(wsPingTimer){ clearInterval(wsPingTimer); wsPingTimer = null; }
   wsPingPending = {};
+  wsLatencyMs = null;
 }
 function sendWsPing(){
   if(!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -2262,13 +2242,14 @@ function sendWsPing(){
 }
 function startWsPing(){
   stopWsPing();
+  if(document.body.classList.contains('viewer-mode')) return;
   sendWsPing();
   wsPingTimer = setInterval(sendWsPing, 2000);
 }
 function wsStatusText(ok){
   if(replaySyncPaused) return '\u91cd\u6f14\u4e2d';
   if(!ok) return '\u91cd\u8fde\u4e2d';
-  var latency = Number(wsLatencyMs);
+  var latency = wsLatencyMs == null ? NaN : Number(wsLatencyMs);
   return '\u5b9e\u65f6' + (isFinite(latency) && latency >= 0 ? (' ' + (latency < 10 ? latency.toFixed(1) : latency.toFixed(0)) + 'ms') : '');
 }
 function updateWsStatusLabel(){
@@ -3709,6 +3690,9 @@ async function clearHistory(){
     var data = await postJson('/api/history/clear', {});
     selectedSnSet = {};
     selectedMacSet = {};
+    droneDetailCache = {};
+    droneDetailLoading = {};
+    hideInfoCard();
     trackCache = {};
     trackFetchMeta = {};
     trackLineSig = {};
@@ -3729,6 +3713,9 @@ function removeHistorySnClientState(sn){
   delete selectedSnSet[sn];
   if(mac) delete selectedMacSet[mac];
   delete historyHiddenSnSet[sn];
+  delete droneDetailCache[sn];
+  delete droneDetailLoading[sn];
+  if(activeInfoSn === sn) hideInfoCard();
   delete trackCache[sn];
   delete trackLoading[sn];
   delete trackFetchMeta[sn];
@@ -3739,10 +3726,7 @@ function removeHistorySnClientState(sn){
   }
   latestDroneRows = (Array.isArray(latestDroneRows) ? latestDroneRows : []).filter(keepOther);
   latestMapRows = (Array.isArray(latestMapRows) ? latestMapRows : []).filter(keepOther);
-  syncTableSelectionUi();
-  renderLiveCards(latestDroneRows);
-  renderMapMiniList(latestDroneRows);
-  refreshTrackMgrOptions(latestDroneRows);
+  renderDroneTable(latestDroneRows);
   refreshReplayBounds(false);
   updateMap(Array.isArray(latestDroneRows) ? latestDroneRows : []);
 }
@@ -4296,14 +4280,16 @@ function renderDroneTable(list){
 function connect(){
   var wsProto = (location.protocol === 'https:') ? 'wss://' : 'ws://';
   ws = new WebSocket(wsProto + location.host + '/ws');
-  ws.onopen  = function(){ setWsState(true); startWsPing(); };
+  ws.onopen  = function(){ lastLogsSeq = -1; lastApsSeq = -1; setWsState(true); startWsPing(); };
   ws.onclose = function(){ stopWsPing(); setWsState(false); reconnTimer=setTimeout(connect,2000); };
   ws.onerror = function(){ ws.close(); };
   ws.onmessage = function(ev){
-    var d = JSON.parse(ev.data);
-    if(noteWsSample(d)) return;
+    var d;
+    try{ d = JSON.parse(ev.data); }catch(_e){ return; }
+    if(noteWsSample(d) || !d || !Array.isArray(d.drones)) return;
     if(uiFrozen || replaySyncPaused){
-      frozenPendingData = d;
+      if(d.meta && d.meta.viewer_loading) return;
+      frozenPendingData = Object.assign({}, frozenPendingData, d);
       renderReplayCard();
       return;
     }
@@ -4327,10 +4313,6 @@ function onData(d){
   qs('cur-ts').textContent = d.ts;
   if(qs('cur-ch')) qs('cur-ch').textContent = d.ch;
   var list = (Array.isArray(d.drones) ? d.drones : []).filter(includeDroneByFirmware);
-  var live = list.filter(function(x){ return x && !x.lost; }).length;
-  if(qs('n-total')) qs('n-total').textContent = String(list.length);
-  qs('n-live').textContent = live;
-  if(qs('n-lost')) qs('n-lost').textContent = list.length - live;
   syncFieldHighlights(list);
   handleDroneNotifications(list);
   latestDroneMap = {};
@@ -4339,6 +4321,9 @@ function onData(d){
   syncSelectedFromRows(latestDroneRows);
 
   renderDroneTable(list);
+  Object.keys(droneDetailCache).forEach(function(sn){
+    if(!latestDroneMap[sn]) delete droneDetailCache[sn];
+  });
   ensureHighlightAnimation();
 
   var box = qs('logbox');
@@ -7020,6 +7005,7 @@ _MAIN_PAGE_PATCH_JS = r"""
     if(liveCards && liveCards.getAttribute('data-bound') !== '1'){
       liveCards.setAttribute('data-bound', '1');
       liveCards.addEventListener('click', function(ev){
+        if(liveCards.getAttribute('data-vue-mounted') === '1') return;
         var copyBtn = ev.target && ev.target.closest ? ev.target.closest('.copy-sn') : null;
         if(copyBtn){
           ev.preventDefault();
@@ -7681,13 +7667,7 @@ def _inject_html_once(html_src: str, marker: str, extra: str) -> str:
     return html_src.replace(marker, extra + marker, 1)
 
 def _rid_home_asset_url() -> str:
-    asset_url = "/assets/vue/rid-home.js"
-    asset_path = os.path.join(os.path.dirname(__file__), "assets", "vue", "rid-home.js")
-    try:
-        st = os.stat(asset_path)
-        return f"{asset_url}?v={int(st.st_mtime)}-{int(st.st_size)}"
-    except OSError:
-        return asset_url
+    return _station_vue_asset_url("rid-home.js")
 
 def _build_html() -> str:
     html_src = _PAGE_HTML
@@ -7704,9 +7684,7 @@ def _build_html() -> str:
     return html_src
 
 def _build_login_html(next_path: str = "/", status_message: str = "", status_error: bool = False) -> str:
-    safe_next = str(next_path or "/")
-    if not safe_next.startswith("/") or safe_next.startswith("//"):
-        safe_next = "/"
+    safe_next = _local_page_destination(next_path or "/")
     password_enabled = _auth_login_method_enabled("password")
     sso_available = any(bool(_sso_link_state(item).get("active")) for item in _normalize_sso_links(AUTH_CFG.get("sso_links")))
     passkey_enabled = _auth_login_method_enabled("passkey")
@@ -7773,7 +7751,7 @@ button:hover{{transform:translateY(-1px);filter:brightness(1.05)}}
 .status{{min-height:20px;margin-top:14px;color:var(--muted);font-size:13px;white-space:pre-wrap}}
 .status.err{{color:var(--warn)}}
 @keyframes fade{{from{{opacity:0;transform:translateY(5px)}}to{{opacity:1;transform:none}}}}
-</style></head><body>
+</style></head><body data-next="{_html_escape(safe_next)}">
 <main class="card">
   <h1 class="brand">Light RID Scanner</h1>
   <p class="desc">登录 Light RID Scanner</p>
@@ -7781,7 +7759,7 @@ button:hover{{transform:translateY(-1px);filter:brightness(1.05)}}
   {status_html}
 </main>
 <script>
-const nextPath = {json.dumps(safe_next, ensure_ascii=False)};
+const nextPath = document.body.dataset.next;
 const form = document.getElementById('login-form');
 const statusEl = document.getElementById('status');
 const passkeyBtn = document.getElementById('btn-passkey-login');
@@ -7894,9 +7872,7 @@ if(passkeyBtn){{
 </body></html>"""
 
 def _build_eula_html(next_path: str = "/") -> str:
-    safe_next = str(next_path or "/")
-    if not safe_next.startswith("/") or safe_next.startswith("//"):
-        safe_next = "/"
+    safe_next = _local_page_destination(next_path or "/")
     eula_html = _markdown_to_html(_load_eula_markdown())
     return f"""<!doctype html><html lang="zh"><head>
 <meta charset="utf-8">
@@ -7937,7 +7913,7 @@ button.warn{{border-color:color-mix(in srgb,var(--warn) 50%,var(--border));color
 button:disabled{{opacity:.58;cursor:not-allowed}}
 .status{{min-height:20px;color:var(--muted);font-size:13px;white-space:pre-wrap}}
 .status.err{{color:var(--warn)}}
-</style></head><body>
+</style></head><body data-next="{_html_escape(safe_next)}">
 <main class="shell">
   <div class="head">
     <div>
@@ -7957,7 +7933,7 @@ button:disabled{{opacity:.58;cursor:not-allowed}}
   </section>
 </main>
 <script>
-const nextPath = {json.dumps(safe_next, ensure_ascii=False)};
+const nextPath = document.body.dataset.next;
 const READ_WAIT_MS = 5000;
 const readStartMs = Date.now();
 function qs(id){{ return document.getElementById(id); }}
@@ -8400,6 +8376,9 @@ qs('btn-refresh').addEventListener('click',function(){loadStatus().catch(e=>setS
 
 def _station_asset_roots() -> list[Path]:
     roots: list[Path] = []
+    package_dir = getattr(globals().get("RUNTIME_CONTEXT"), "package_dir", None)
+    if package_dir:
+        roots.append(Path(package_dir))
     base_dir = Path(__file__).resolve().parent
     roots.append(base_dir)
     frozen_root = getattr(sys, "_MEIPASS", None)
@@ -8429,9 +8408,9 @@ def _station_asset_path(*parts: str) -> Path | None:
     return None
 
 
-def _station_settings_asset_url() -> str:
-    asset_url = "/assets/vue/station-settings.js"
-    asset_path = _station_asset_path("assets", "vue", "station-settings.js")
+def _station_vue_asset_url(filename: str) -> str:
+    asset_url = f"/assets/vue/{filename}"
+    asset_path = _station_asset_path("assets", "vue", filename)
     if asset_path is None:
         return asset_url
     try:
@@ -8497,7 +8476,8 @@ def _build_settings_html() -> str:
         html_src = template_path.read_text(encoding="utf-8")
     except OSError:
         return '<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>Light RID Scanner</title></head><body>settings template missing</body></html>'
-    return html_src.replace("</body>", f'<script src="{_station_settings_asset_url()}"></script></body>', 1)
+    asset_url = _station_vue_asset_url("station-settings.js")
+    return html_src.replace("</body>", f'<script src="{asset_url}"></script></body>', 1)
 
 def sanitize_http_header_value(value, fallback: str = "") -> str:
     raw = value if value not in (None, "") else fallback
@@ -8736,7 +8716,7 @@ def http_server_thread() -> None:
 
         def _require_auth(self) -> bool:
             if not _web_access_allowed(_client_ip_from_handler(self)):
-                _op_log("web-access-deny", str(self.path or ""), ip=_client_ip_from_handler(self), ok=False)
+                _op_log("web-access-deny", path, ip=_client_ip_from_handler(self), ok=False)
                 self._access_denied_page()
                 return False
             if not _auth_enabled():
@@ -8755,21 +8735,19 @@ def http_server_thread() -> None:
                 return False
             try:
                 from urllib.parse import quote, urlparse, parse_qs
-                target = str(self.path or "/")
-                if not target.startswith("/") or target.startswith("//"):
-                    target = "/"
+                target = _local_page_destination(self.path or "/")
                 parsed_target = urlparse(target)
                 target_query = parse_qs(parsed_target.query or "")
                 if parsed_target.path in ("/", "/index.html") and _request_prefers_mobile_home(self.headers, target_query):
                     target = "/m/" + (("?" + parsed_target.query) if parsed_target.query else "")
-                self._redirect("/login?next=" + quote(target, safe="/?=&%"))
+                self._redirect("/login?next=" + quote(target, safe="/"))
             except Exception:
                 self._redirect("/login")
             return False
 
         def _require_page_api(self) -> bool:
             if not _web_access_allowed(_client_ip_from_handler(self)):
-                _op_log("web-api-deny", str(self.path or ""), ip=_client_ip_from_handler(self), ok=False)
+                _op_log("web-api-deny", self.path.partition("?")[0], ip=_client_ip_from_handler(self), ok=False)
                 self._page_api_fail(403, "当前无权访问该界面")
                 return False
             if not _request_same_origin(self.headers):
@@ -8798,22 +8776,20 @@ def http_server_thread() -> None:
                 return False
             ip = self.client_address[0] if self.client_address else ""
             if bool(API_CFG.get("whitelist_enabled")) and (not _api_access_allowed(ip)):
-                _op_log("api-whitelist-deny", str(self.path or ""), ip=str(ip or "-"), ok=False)
+                _op_log("api-whitelist-deny", self.path.partition("?")[0], ip=str(ip or "-"), ok=False)
                 self._api_whitelist_fail()
                 return False
-            limited, retry_after = _rate_limited("api-token", ip, str(self.path or ""), limit=24, window_sec=120, block_sec=600)
+            limited, retry_after = _rate_limited("api-token", ip, limit=24, window_sec=120, block_sec=600)
             if limited:
                 self._rate_limit_fail(retry_after)
                 return False
             token = _api_token_from_request(self.headers, query)
             matched_token = _api_token_check_value(token)
-            if matched_token:
-                if bool(matched_token.get("single_use")):
-                    _api_mark_token_used(str(matched_token.get("id") or ""))
-                _rate_note("api-token", ip, str(self.path or ""), success=True, limit=24, window_sec=120, block_sec=600)
+            if matched_token and (not matched_token.get("single_use") or _api_mark_token_used(matched_token["id"])):
+                _rate_note("api-token", ip, success=True, limit=24, window_sec=120, block_sec=600)
                 return True
-            _rate_note("api-token", ip, str(self.path or ""), success=False, limit=24, window_sec=120, block_sec=600)
-            _op_log("api-token-deny", str(self.path or ""), ip=str(ip or "-"), ok=False)
+            _rate_note("api-token", ip, success=False, limit=24, window_sec=120, block_sec=600)
+            _op_log("api-token-deny", self.path.partition("?")[0], ip=str(ip or "-"), ok=False)
             self._api_token_fail()
             return False
 
@@ -8950,9 +8926,7 @@ def http_server_thread() -> None:
                     self._send_json({"ok": False, "error": str(e)}, 500)
                 return
             if path in ("/eula", "/eula.html"):
-                next_path = str((query.get("next") or ["/"])[0] or "/")
-                if not next_path.startswith("/") or next_path.startswith("//"):
-                    next_path = "/"
+                next_path = _local_page_destination((query.get("next") or ["/"])[0] or "/")
                 body = _build_eula_html(next_path).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -8969,13 +8943,11 @@ def http_server_thread() -> None:
                         "eula_url": EULA_URL,
                     }, 428)
                 else:
-                    target = str(self.path or "/")
-                    if not target.startswith("/") or target.startswith("//"):
-                        target = "/"
-                    self._redirect("/eula?next=" + quote(target, safe="/?=&%"))
+                    target = _local_page_destination(self.path or "/")
+                    self._redirect("/eula?next=" + quote(target, safe="/"))
                 return
             if (not path.startswith("/api/")) and path != "/ws" and (not _web_access_allowed(_client_ip_from_handler(self))):
-                _op_log("web-access-deny", str(self.path or ""), ip=_client_ip_from_handler(self), ok=False)
+                _op_log("web-access-deny", path, ip=_client_ip_from_handler(self), ok=False)
                 self._access_denied_page()
                 return
             if path == "/api/oobe/status":
@@ -9014,9 +8986,7 @@ def http_server_thread() -> None:
                     self._redirect("/oobe")
                 return
             if path in ("/login", "/login.html"):
-                next_path = str((query.get("next") or ["/"])[0] or "/")
-                if not next_path.startswith("/") or next_path.startswith("//"):
-                    next_path = "/"
+                next_path = _local_page_destination((query.get("next") or ["/"])[0] or "/")
                 if not _auth_enabled():
                     self._redirect(next_path)
                     return
@@ -9031,22 +9001,20 @@ def http_server_thread() -> None:
                     _ignored_pass, check_code = pass_value.split("?check=", 1)
                 if check_code:
                     ip = _client_ip_from_handler(self)
-                    subject = check_code[:12]
+                    subject = "sso"
                     limited, retry_after = _rate_limited("login-sso", ip, subject, limit=8, window_sec=300, block_sec=900)
                     if limited:
                         self._rate_limit_fail(retry_after)
                         return
                     sso_item = _auth_check_sso_link(check_code)
                     ok_login = bool(sso_item)
+                    if ok_login and sso_item.get("single_use"):
+                        ok_login = _auth_mark_sso_used(check_code)
                     _rate_note("login-sso", ip, subject, success=ok_login, limit=8, window_sec=300, block_sec=900)
-                    _op_log("login-sso", "next=" + next_path, actor=subject, ip=ip, ok=ok_login)
+                    _op_log("login-sso", "next=" + next_path.partition("?")[0], actor=subject, ip=ip, ok=ok_login)
                     if ok_login:
-                        if bool((sso_item or {}).get("single_use")):
-                            _auth_mark_sso_used(check_code)
                         self._auth_set_cookie_token = _auth_issue_session()
-                        sso_next = str((sso_item or {}).get("next") or next_path or "/")
-                        if not sso_next.startswith("/") or sso_next.startswith("//"):
-                            sso_next = "/"
+                        sso_next = _local_page_destination((sso_item or {}).get("next") or next_path or "/")
                         self._redirect(sso_next)
                     else:
                         body = _build_login_html(next_path, "SSO 登录失败或链接已失效", True).encode("utf-8")
@@ -9653,18 +9621,16 @@ def http_server_thread() -> None:
                 client_entry = {
                     "sock": sock,
                     "mode": ws_mode,
+                    "needs_initial_state": ws_mode == "home",
                     "send_lock": Lock(),
                     "next_send_at": (time.monotonic() + 5.0) if ws_mode == "settings" else 0.0,
                 }
+                import json as _json
+                if ws_mode == "settings":
+                    _ws_send_client(client_entry, _ws_frame(
+                        _json.dumps(_ws_settings_runtime_payload(), ensure_ascii=False).encode()))
                 with _ws_lock:
                     _ws_clients.append(client_entry)
-                import json as _json
-                try:
-                    initial_payload = _ws_settings_runtime_payload() if ws_mode == "settings" else _state_snapshot(lightweight=True)
-                    _ws_send_client(client_entry, _ws_frame(
-                        _json.dumps(initial_payload, ensure_ascii=False).encode()))
-                except Exception:
-                    pass
                 # Keep connection open and drain incoming frames until disconnect.
                 try:
                     sock.settimeout(120)
@@ -9707,9 +9673,7 @@ def http_server_thread() -> None:
                 if not ok:
                     self._send_json({"ok": False, "error": msg}, 500)
                     return
-                next_path = str(body.get("next") or "/")
-                if not next_path.startswith("/") or next_path.startswith("//"):
-                    next_path = "/"
+                next_path = _local_page_destination(body.get("next") or "/")
                 self._send_json({"ok": True, "accepted": True, "next": next_path, "set_path": msg}, 200)
                 return
             if _eula_redirect_required(path):
@@ -10462,7 +10426,7 @@ def http_server_thread() -> None:
                 if not ok:
                     self._send_json({"ok": False, "error": msg, "links": links}, 500)
                     return
-                _op_log("login-link-delete", "check=" + check[:12], actor="-", ip=_client_ip_from_handler(self), ok=True)
+                _op_log("login-link-delete", "", actor="-", ip=_client_ip_from_handler(self), ok=True)
                 self._send_json({"ok": True, "deleted": True, "links": links}, 200)
             elif path == "/api/web/base/save":
                 body = self._read_json_body()

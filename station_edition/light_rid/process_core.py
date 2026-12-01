@@ -212,6 +212,7 @@ NEW_FW_DETAIL_KEYS = (
     "operation_state", "operation_state_text",
     "coord_sys", "coord_sys_text",
     "horizontal_accuracy", "vertical_accuracy", "speed_accuracy",
+    "horizontal_accuracy_text", "vertical_accuracy_text", "speed_accuracy_text",
     "timestamp_ms", "timestamp_accuracy", "timestamp_accuracy_text",
     "home_lat", "home_lon", "aux_lat", "aux_lon",
     "pos_a_lat", "pos_a_lon", "pos_b_lat", "pos_b_lon",
@@ -222,8 +223,18 @@ def _copy_new_fw_detail(dst: dict, src: dict | None) -> None:
     if not isinstance(src, dict):
         return
     for key in NEW_FW_DETAIL_KEYS:
-        if key in src:
-            dst[key] = src.get(key)
+        value = src.get(key)
+        if value is not None and (key not in ("operator_positions", "raw_coords") or value):
+            dst[key] = value
+    for field, alias in (
+        ("aircraft_category", "aircraft_classification"),
+        ("aircraft_category_text", "aircraft_classification_text"),
+        ("operation_state", "operational_status"),
+        ("operation_state_text", "operational_status_text"),
+        ("gb_data_len", "gb_data_length"),
+    ):
+        if src.get(field) is None and src.get(alias) is not None:
+            dst[field] = src[alias]
 
 def _role_coord_valid(item: dict | None) -> bool:
     if not isinstance(item, dict):
@@ -397,14 +408,26 @@ def _history_track_updated_wall_ts(raw_tracks) -> float | None:
             return None
     return None
 
-def _history_copy_tracks(dst: dict, src: dict | None) -> None:
-    tracks = _sanitize_tracks((src or {}).get("tracks") or (src or {}).get("track") or [])
-    dst["tracks"] = tracks
-    dst["track"] = _track_store_primary(tracks, "aircraft")
-    track_ts = (src or {}).get("track_updated_wall_ts")
-    if track_ts is None:
-        track_ts = _history_track_updated_wall_ts(tracks)
-    dst["track_updated_wall_ts"] = track_ts
+def _history_copy_tracks(dst: dict, src: dict) -> None:
+    tracks = src.get("tracks")
+    if not isinstance(tracks, dict):
+        tracks = _sanitize_tracks(src.get("track") or [])
+    dst["tracks"] = {
+        **tracks,
+        "aircraft": list(tracks.get("aircraft") or []),
+        "operator": list(tracks.get("operator") or []),
+    }
+    primary = src.get("track")
+    if isinstance(primary, list):
+        dst["track"] = list(primary)
+    else:
+        dst["track"] = _track_primary_points(dst["tracks"]["aircraft"], "aircraft")
+    updated_at = src.get("track_updated_wall_ts")
+    last = tracks.get("last_aircraft")
+    if updated_at is None and last:
+        stamp = last.get("receive_time_ms") or last.get("timestamp_ms")
+        updated_at = stamp / 1000.0 if stamp else None
+    dst["track_updated_wall_ts"] = updated_at
 
 def _history_merge_tracks(dst: dict, src: dict | None) -> None:
     merged = _sanitize_tracks(dst)
@@ -498,27 +521,10 @@ def _history_touch(e: dict, now: float, now_wall: float) -> None:
             "sn": sn,
             "first_seen_ts": e.get("first_seen_ts", now),
             "first_seen_wall_ts": e.get("first_seen_wall_ts", now_wall),
-            "last_seen_ts": now,
-            "last_seen_wall_ts": now_wall,
             "pkt_count_total": 0,
             "notify_first_online_sent": False,
             "notify_last_wall_ts": 0.0,
             "last_online_duration_sec": e.get("last_online_duration_sec"),
-            "ssid": e.get("ssid"),
-            "capture_type": e.get("capture_type"),
-            "uas_id": _uas_id_clean(e.get("uas_id")),
-            "firmware_type": _firmware_type_key(e.get("firmware_type")),
-            "pilot_lat": e.get("pilot_lat"),
-            "pilot_lon": e.get("pilot_lon"),
-            "pilot_loc_type": e.get("pilot_loc_type"),
-            "pilot_loc_type_text": e.get("pilot_loc_type_text"),
-            "pilot_alt": e.get("pilot_alt"),
-            "last_capture_wall_ts": e.get("last_capture_wall_ts"),
-            "raw_packets": list(e.get("raw_packets") or [])[-HISTORY_RAW_PACKET_SNAPSHOT_LIMIT:],
-            "scan_type": _scan_type_key(e.get("scan_type")),
-            "tracks": _sanitize_tracks(e.get("tracks") or e.get("track") or []),
-            "track": _track_store_primary(e.get("tracks") or e.get("track") or [], "aircraft"),
-            "track_updated_wall_ts": e.get("track_updated_wall_ts"),
         }
         history_table[sn] = h
     h["sn"] = sn
@@ -553,18 +559,6 @@ def _history_touch(e: dict, now: float, now_wall: float) -> None:
     h.setdefault("notify_first_online_sent", False)
     h.setdefault("notify_last_wall_ts", 0.0)
     h.setdefault("last_online_duration_sec", e.get("last_online_duration_sec"))
-    h.setdefault("pilot_lat", e.get("pilot_lat"))
-    h.setdefault("pilot_lon", e.get("pilot_lon"))
-    h.setdefault("pilot_loc_type", e.get("pilot_loc_type"))
-    h.setdefault("pilot_loc_type_text", e.get("pilot_loc_type_text"))
-    h.setdefault("pilot_alt", e.get("pilot_alt"))
-    h.setdefault("raw_packets", list(e.get("raw_packets") or [])[-HISTORY_RAW_PACKET_SNAPSHOT_LIMIT:])
-    h.setdefault("scan_type", _scan_type_key(e.get("scan_type")))
-    h.setdefault("uas_id", _uas_id_clean(e.get("uas_id")))
-    h.setdefault("firmware_type", _firmware_type_key(e.get("firmware_type")))
-    h.setdefault("tracks", _sanitize_tracks(e.get("tracks") or e.get("track") or []))
-    h.setdefault("track", _track_store_primary(h.get("tracks"), "aircraft"))
-    h.setdefault("track_updated_wall_ts", e.get("track_updated_wall_ts"))
     _history_mark_dirty()
 
 def _history_raw_packet_wall_ts(raw: dict, fallback: float | None = None) -> float:
@@ -2076,9 +2070,9 @@ def state_update(src_mac: str, decoded: dict, rssi: int | None,
                             if b is not None:
                                 e["move_dir"]  = _bearing8(b)
                                 e["move_dist"] = d
-                e["alt"]    = loc.get("alt_geodetic")
-                e["speed"]  = loc.get("speed_ms")
-                e["vspeed"] = loc.get("vspeed_ms")
+                for key, src_key in (("alt", "alt_geodetic"), ("speed", "speed_ms"), ("vspeed", "vspeed_ms")):
+                    if loc.get(src_key) is not None:
+                        e[key] = loc[src_key]
                 if loc.get("direction_deg") is not None:
                     e["move_dir"] = loc.get("direction_deg")
                 if firmware_type_key == "new":
@@ -2118,19 +2112,21 @@ def state_update(src_mac: str, decoded: dict, rssi: int | None,
                 if (-90.0 <= plat <= 90.0) and (-180.0 <= plon <= 180.0):
                     e["pilot_lat"] = plat
                     e["pilot_lon"] = plon
-                    e["pilot_alt"] = sys_loc.get("pilot_alt")
-                    e["pilot_loc_type"] = sys_loc.get("pilot_loc_type")
-                    e["pilot_loc_type_text"] = str(sys_loc.get("pilot_loc_type_text") or "")
+                    for key in ("pilot_alt", "pilot_loc_type", "pilot_loc_type_text"):
+                        if sys_loc.get(key) is not None:
+                            e[key] = sys_loc[key]
             except Exception:
                 pass
 
         _apply_decoded_role_positions(e, loc, sys_loc, meta if isinstance(meta, dict) else None)
         track_samples = _track_samples_from_decoded(decoded, int(now_wall * 1000.0), packet_hash=str(pl_sig))
         e["track_samples"] = track_samples
-        e["tracks"] = _sanitize_tracks(e.get("tracks") or e.get("track") or [])
+        if not isinstance(e.get("tracks"), dict):
+            e["tracks"] = _sanitize_tracks(e.get("track") or [])
         for sample in track_samples:
             _track_store_append_sample(e["tracks"], sample)
-        e["track"] = _track_store_primary(e["tracks"], "aircraft")
+        if track_samples:
+            e["track"] = _track_primary_points(e["tracks"]["aircraft"], "aircraft")
         last_aircraft = e["tracks"].get("last_aircraft")
         if isinstance(last_aircraft, dict):
             e["track_updated_wall_ts"] = float((last_aircraft.get("receive_time_ms") or last_aircraft.get("timestamp_ms") or 0) / 1000.0)
@@ -2482,6 +2478,8 @@ def _ws_push_loop() -> None:
         dead: list[dict] = []
         with _ws_lock:
             clients = list(_ws_clients)
+        if any(client.get("needs_initial_state") for client in clients):
+            last_home_logs_seq = last_home_aps_seq = None
         for client in clients:
             sock = client.get("sock")
             if sock is None:
@@ -2498,18 +2496,16 @@ def _ws_push_loop() -> None:
                     client["next_send_at"] = now + 5.0
                 else:
                     if home_frame is None:
-                        home_snapshot = _state_snapshot(lightweight=True)
-                        logs_seq = home_snapshot.get("logs_seq")
-                        aps_seq = home_snapshot.get("aps_seq")
-                        if last_home_logs_seq == logs_seq:
-                            home_snapshot.pop("logs", None)
-                        if last_home_aps_seq == aps_seq:
-                            home_snapshot.pop("aps", None)
+                        home_snapshot = _state_snapshot(
+                            lightweight=True, known_logs_seq=last_home_logs_seq,
+                            known_aps_seq=last_home_aps_seq,
+                        )
                         home_payload = _json.dumps(home_snapshot, ensure_ascii=False)
                         home_frame = _ws_frame(home_payload.encode())
-                        last_home_logs_seq = logs_seq
-                        last_home_aps_seq = aps_seq
+                        last_home_logs_seq = home_snapshot["logs_seq"]
+                        last_home_aps_seq = home_snapshot["aps_seq"]
                     _ws_send_client(client, home_frame)
+                    client["needs_initial_state"] = False
             except Exception:
                 dead.append(client)
         if dead:
@@ -2579,7 +2575,8 @@ def _fmt_wall_ts(ts: float | None) -> str:
     except Exception:
         return "-"
 
-def _state_snapshot(lightweight: bool = False) -> dict:
+def _state_snapshot(lightweight: bool = False, *, known_logs_seq: int | None = None,
+                    known_aps_seq: int | None = None) -> dict:
     """Return a JSON-serializable snapshot of current runtime state."""
     now = time.monotonic()
     now_wall = time.time()
@@ -2838,19 +2835,16 @@ def _state_snapshot(lightweight: bool = False) -> dict:
     if lightweight:
         payload.pop("map_drones", None)
         payload["meta"] = _home_meta_summary(payload.get("meta") or {})
+    with log_lock:
+        payload["logs_seq"] = ap_seq
+        if ap_seq != known_logs_seq:
+            payload["logs"] = list(ap_buf)[-80:]
+    aps, aps_seq, aps_total = _ap_snapshot(known_aps_seq)
+    payload.update(aps_seq=aps_seq, aps_total=aps_total)
+    if aps_seq != known_aps_seq:
+        payload["aps"] = aps
     if not lightweight:
-        with log_lock:
-            logs = list(ap_buf)[-80:]
-            logs_seq = ap_seq
-        aps, aps_seq, aps_total = _ap_snapshot()
-        payload.update({
-            "logs": logs,
-            "logs_seq": logs_seq,
-            "aps": aps,
-            "aps_seq": aps_seq,
-            "aps_total": aps_total,
-            "notifications": _notification_payload(200),
-        })
+        payload["notifications"] = _notification_payload(200)
     return payload
 
 def _api_iso_now(ts: float | None = None) -> str:

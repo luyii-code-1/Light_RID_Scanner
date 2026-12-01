@@ -200,15 +200,16 @@ function applyTheme(theme){
 async function api(path, opts){
   const r = await fetch(path, Object.assign({cache:'no-store', headers:pageHeaders()}, opts || {}));
   const d = await r.json().catch(()=>({}));
-  if(r.status === 401){ location.href='/'; throw new Error('login required'); }
+  if(r.status === 401){ location.replace('/login?next=/nodes'); throw new Error('login required'); }
   if(!r.ok || d.ok === false) throw new Error(d.error || ('HTTP ' + r.status));
   return d;
 }
 async function post(path, body){ return api(path, {method:'POST', headers:pageHeaders({'Content-Type':'application/json'}), body:JSON.stringify(body || {})}); }
 function setStatus(id, text, err){ var el=qs(id); if(el){ el.textContent=text||'-'; el.classList.toggle('err', !!err); } }
-function fmtMs(v){ var n=Number(v); return isFinite(n) ? Math.round(n)+'ms' : '—'; }
+function fmtMs(v){ var n=Number(v); return v != null && v !== '' && isFinite(n) ? Math.round(n)+'ms' : '—'; }
 function fmtTime(ts){ var n=Number(ts); if(!isFinite(n) || n <= 0) return '—'; try{return new Date(n*1000).toLocaleString();}catch(_e){return String(ts);} }
 var state = {nodes:[], records:[], selectedId:null, selectedSsoUrl:'', checkedIds:{}};
+var detailRevision = 0;
 function nodeById(id){ return state.nodes.find(function(n){ return Number(n.id) === Number(id); }) || null; }
 function recordById(id){ return state.records.find(function(n){ return Number(n.id) === Number(id); }) || null; }
 function selectedIds(){ return Object.keys(state.checkedIds || {}).filter(function(key){ return !!state.checkedIds[key]; }).map(function(key){ return Number(key); }).filter(Boolean); }
@@ -238,7 +239,7 @@ function writeCachedSso(node, payload){
   }catch(_e){}
 }
 function detailRows(rows){
-  return rows.map(function(r){ return '<div class="detail-row"><div class="k">'+String(r[0] || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')+'</div><div class="v">'+String(r[1] || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')+'</div></div>'; }).join('');
+  return rows.map(function(r){ return '<div class="detail-row"><div class="k">'+String(r[0] || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')+'</div><div class="v">'+String(r[1] ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')+'</div></div>'; }).join('');
 }
 function renderLists(){
   if(window.__RID_NODE_CENTER_BRIDGE__ && typeof window.__RID_NODE_CENTER_BRIDGE__.update === 'function'){
@@ -247,6 +248,7 @@ function renderLists(){
   updateSelectionButtons();
 }
 function showBasic(id){
+  detailRevision++;
   var n = nodeById(id) || {};
   var station = n.station || {}, svc = n.service || {}, rec = recordById(id) || {};
   state.selectedId = Number(id);
@@ -265,26 +267,29 @@ function showBasic(id){
   renderLists();
 }
 async function showLoad(id){
+  var revision = ++detailRevision;
   var n = nodeById(id) || {};
   state.selectedId = Number(id);
   state.selectedSsoUrl = readCachedSso(n);
   qs('detail-title').textContent = (n.name || '节点') + ' 负载';
   qs('detail-copy').textContent = '12 小时负载曲线';
+  qs('load-chart').classList.remove('show');
   qs('detail-body').innerHTML = detailRows([['API 地址', n.base_url || '—'], ['当前状态', n.ok ? '在线' : '离线'], ['扫描数据', String(n.online_count || 0) + '/' + String(n.count || 0)]]);
   setStatus('detail-status', '正在读取负载数据...', false);
   renderLists();
   try{
-    const d = await withViewerPageLoading((n.name || '节点') + ' 负载数据', '正在读取数据', function(){
-      return api('/api/nodes/metrics?node_id=' + encodeURIComponent(id) + '&window=12h');
-    });
+    const d = await api('/api/nodes/metrics?node_id=' + encodeURIComponent(id) + '&window=12h');
+    if(revision !== detailRevision || state.selectedId !== Number(id)) return;
     drawChart(Array.isArray(d.items) ? d.items : []);
     setStatus('detail-status', d.items && d.items.length ? ('已加载 ' + d.items.length + ' 条样本') : (d.error || '无负载数据'), !(d.items && d.items.length));
   }catch(e){
+    if(revision !== detailRevision || state.selectedId !== Number(id)) return;
     drawChart([]);
     setStatus('detail-status', '负载读取失败: ' + (e.message || e), true);
   }
 }
 function showScan(id){
+  detailRevision++;
   var n = nodeById(id) || {};
   state.selectedId = Number(id);
   state.selectedSsoUrl = readCachedSso(n);
@@ -319,7 +324,7 @@ function drawChart(items){
     ctx.beginPath();
     rows.forEach(function(r){
       var v = Number(r[key]);
-      if(!isFinite(v)) return;
+      if(r[key] == null || r[key] === '' || !isFinite(v)){ has=false; return; }
       v = Math.max(0, Math.min(100, v));
       var x = pad.l + ((Number(r.ts)-minTs)/(maxTs-minTs))*plotW;
       var y = pad.t + (1 - v/100)*plotH;
@@ -379,6 +384,8 @@ async function deleteSelected(){
 }
 async function createSso(){
   if(!state.selectedId) return;
+  var revision = ++detailRevision;
+  var id = state.selectedId;
   var node = nodeById(state.selectedId) || {};
   var cached = readCachedSso(node);
   if(cached){
@@ -389,10 +396,17 @@ async function createSso(){
     return;
   }
   setStatus('detail-status', '正在生成 SSO 登录链接...', false);
-  var d = await post('/api/nodes/sso', {node_id:state.selectedId});
-  state.selectedSsoUrl = d.url || '';
+  var d;
+  try{
+    d = await post('/api/nodes/sso', {node_id:id});
+  }catch(error){
+    if(revision === detailRevision && state.selectedId === id) throw error;
+    return;
+  }
   writeCachedSso(node, d);
-  qs('detail-body').innerHTML = detailRows([['SSO URL', state.selectedSsoUrl || '—'], ['节点', (nodeById(state.selectedId)||{}).name || state.selectedId]]);
+  if(revision !== detailRevision || state.selectedId !== id) return;
+  state.selectedSsoUrl = d.url || '';
+  qs('detail-body').innerHTML = detailRows([['SSO URL', state.selectedSsoUrl || '—'], ['节点', node.name || id]]);
   qs('btn-open-sso').disabled = !state.selectedSsoUrl;
   setStatus('detail-status', state.selectedSsoUrl ? '已生成' : '无可用链接', !state.selectedSsoUrl);
 }

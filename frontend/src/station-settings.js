@@ -1076,6 +1076,7 @@ function fmtMetricTime(ts){
   return d.toLocaleString();
 }
 function metricNumber(v){
+  if(v == null || v === '') return null;
   var n = Number(v);
   return isFinite(n) ? n : null;
 }
@@ -1321,18 +1322,12 @@ function drawMetricSpark(def, rows, range){
     var n = Math.max(0, Math.min(maxV, Number(v || 0)));
     return padPx.t + (1 - (n / maxV)) * plotH;
   }
-  var drawn = false;
   var firstPt = null, lastPt = null;
-  ctx.beginPath();
-  rows.forEach(function(p){
-    var raw = rawValue(p);
-    if(raw == null) return;
-    var x = xFor(p.ts), y = yFor(raw);
-    if(!drawn){ ctx.moveTo(x,y); firstPt = {x:x,y:y}; drawn = true; }
-    else ctx.lineTo(x,y);
-    lastPt = {x:x,y:y};
-  });
-  if(drawn){
+  function finishSegment(){
+    if(!firstPt) return;
+    ctx.strokeStyle = def.color;
+    ctx.lineWidth = 2 * dpr;
+    ctx.stroke();
     ctx.save();
     ctx.lineTo(lastPt.x, h - padPx.b);
     ctx.lineTo(firstPt.x, h - padPx.b);
@@ -1341,19 +1336,25 @@ function drawMetricSpark(def, rows, range){
     ctx.fillStyle = def.color;
     ctx.fill();
     ctx.restore();
-    ctx.beginPath();
-    drawn = false;
-    rows.forEach(function(p){
-      var raw = rawValue(p);
-      if(raw == null) return;
-      var x = xFor(p.ts), y = yFor(raw);
-      if(!drawn){ ctx.moveTo(x,y); drawn = true; }
-      else ctx.lineTo(x,y);
-    });
-    ctx.strokeStyle = def.color;
-    ctx.lineWidth = 2 * dpr;
-    ctx.stroke();
+    if(firstPt === lastPt){
+      ctx.beginPath();
+      ctx.arc(firstPt.x, firstPt.y, 2 * dpr, 0, 2 * Math.PI);
+      ctx.fillStyle = def.color;
+      ctx.fill();
+    }
+    firstPt = null;
   }
+  rows.forEach(function(p){
+    var raw = rawValue(p);
+    if(raw == null){ finishSegment(); return; }
+    lastPt = {x:xFor(p.ts), y:yFor(raw)};
+    if(!firstPt){
+      firstPt = lastPt;
+      ctx.beginPath();
+      ctx.moveTo(lastPt.x, lastPt.y);
+    }else ctx.lineTo(lastPt.x, lastPt.y);
+  });
+  finishSegment();
   ctx.fillStyle = muted;
   ctx.textBaseline = 'alphabetic';
   ctx.font = String(10 * dpr) + 'px sans-serif';

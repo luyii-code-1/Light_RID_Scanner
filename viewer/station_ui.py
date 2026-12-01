@@ -3,11 +3,63 @@
 from __future__ import annotations
 
 import ast
+from html import escape
 
 from viewer.paths import APP_VERSION, ASSETS_DIR, STATION_WEB_SERVER
+from viewer.ui_common import station_page
 
 
 _CACHE: dict[str, str] | None = None
+
+
+def build_viewer_login_page(password_enabled: bool, sso_enabled: bool, next_path: str) -> str:
+    form = ""
+    if password_enabled:
+        form = f"""
+<form id="login-form" method="post" action="/api/login" data-next="{escape(next_path, quote=True)}">
+  <div class="field"><label for="username">用户名</label>
+    <input id="username" name="username" autocomplete="username" required autofocus></div>
+  <div class="field"><label for="password">密码</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required></div>
+  <button class="btn primary" type="submit">登录</button>
+  <div role="status" id="login-status"></div>
+</form>"""
+    message = ""
+    if sso_enabled:
+        message = "<p>单点登录请使用管理员提供的 SSO 链接。</p>"
+    elif not password_enabled:
+        message = "<p>请联系管理员配置登录方式。</p>"
+    body = f'<main class="card login"><h1>登录 Light RID Node Center</h1>{form}{message}</main>'
+    script = """
+const form = document.getElementById('login-form');
+if(form) form.addEventListener('submit', async function(event){
+  event.preventDefault();
+  const button = form.querySelector('button');
+  if(button.disabled) return;
+  const status = document.getElementById('login-status');
+  button.disabled = true;
+  status.textContent = '正在登录…';
+  try{
+    const response = await fetch(form.action, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(Object.fromEntries(new FormData(form)))
+    });
+    const data = await response.json();
+    if(!response.ok || !data.ok) throw new Error(data.error || '登录失败');
+    location.replace(form.dataset.next || '/');
+  }catch(error){
+    status.textContent = error.message || '登录失败';
+    button.disabled = false;
+  }
+});
+"""
+    css = """
+.wrap{max-width:440px;margin:auto;min-height:100dvh;display:grid;align-items:center}
+.login h1{margin:0 0 20px;font-size:22px}
+.login form{display:grid;gap:16px}
+.login [role=status]:empty{display:none}
+"""
+    return station_page("登录", body, script, extra_css=css)
 
 
 def _inject_html_once(html_src: str, marker: str, extra: str) -> str:
@@ -50,7 +102,6 @@ def _load_station_template_parts() -> dict[str, str]:
 def _viewer_patch_js() -> str:
     return r"""
 (function(){
-  document.body.classList.add('viewer-mode');
   var viewerDataLoaded = false;
   var viewerLoadingStartedAt = 0;
   var viewerLoadingTargetText = '远程节点';
@@ -109,6 +160,8 @@ def _viewer_patch_js() -> str:
     if(ver && ver.textContent.indexOf('viewer') < 0) ver.textContent = String(ver.textContent || '') + ' viewer';
   }
   function syncViewerBaseLabels(){
+    var cards = qs('live-card-list');
+    if(cards && cards.getAttribute('data-vue-mounted') === '1') return;
     var rows = Array.isArray(window.latestDroneRows) ? window.latestDroneRows : [];
     var bySn = {};
     rows.forEach(function(e){
@@ -187,6 +240,11 @@ def _viewer_patch_js() -> str:
         var isLoading = !!(d && d.meta && d.meta.viewer_loading);
         if(d && d.meta) d = Object.assign({}, d, {meta: sanitizeViewerMeta(d.meta)});
         if(isLoading){
+          if(viewerDataLoaded){
+            var status = qs('ws-status');
+            if(status) status.textContent = '正在读取节点';
+            return;
+          }
           var targets = Array.isArray(d.meta.viewer_loading_targets) ? d.meta.viewer_loading_targets : [];
           if(targets.length){
             viewerLoadingTargetText = targets.slice(0, 4).join('、') + (targets.length > 4 ? ' 等' : '');
@@ -195,6 +253,7 @@ def _viewer_patch_js() -> str:
         }else{
           viewerDataLoaded = true;
           clearViewerLoadingState();
+          if(typeof window.updateWsStatusLabel === 'function') window.updateWsStatusLabel();
         }
         oldOnData(d);
         setTimeout(tick, 0);
@@ -251,11 +310,6 @@ def _viewer_patch_js() -> str:
     var host = qs('rid-loading-overlay');
     if(host) host.classList.remove('show');
     document.body.classList.remove('rid-loading-active');
-    try{
-      var rows = Array.isArray(window.latestDroneRows) ? window.latestDroneRows : [];
-      if(typeof window.renderDroneTable === 'function') window.renderDroneTable(rows);
-      if(typeof window.renderLiveCards === 'function') window.renderLiveCards(rows);
-    }catch(_e){}
   }
   function setViewerLoadingState(){
     if(viewerDataLoaded) return;
@@ -371,13 +425,14 @@ def _viewer_patch_js() -> str:
 def build_station_viewer_page() -> str:
     parts = _load_station_template_parts()
     html_src = parts["_PAGE_HTML"]
+    html_src = html_src.replace("<body>", '<body class="viewer-mode">', 1)
     html_src = html_src.replace("__APP_VERSION_LABEL__", "viewer " + APP_VERSION)
     html_src = html_src.replace("<title>Light RID Scanner</title>", "<title>Light RID Node Center</title>")
     html_src = html_src.replace("Light RID Scanner", "Light RID Node Center")
     viewer_css = """
 .viewer-base-label{margin:8px 0 6px;padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius);background:color-mix(in srgb,var(--blue) 8%,var(--panel2));color:var(--txt);font:600 12px/1.35 var(--font-ui);white-space:normal;word-break:break-word}
 body.theme-light .viewer-base-label{background:color-mix(in srgb,var(--blue) 7%,var(--panel2))}
-.viewer-mode .detail-reparse-box{display:none !important}
+.viewer-mode .detail-reparse-box,.viewer-mode .info-actions,.viewer-mode .model-map-add{display:none !important}
 .viewer-loading-state{color:var(--dim);font-weight:650}
 .viewer-mode #btn-freeze,
 .viewer-mode #btn-web-notify,

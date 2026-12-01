@@ -4,6 +4,7 @@ from __future__ import annotations
 # shared exec() namespace for later chunks until they become normal modules.
 import argparse
 import base64
+from bisect import bisect_right
 import difflib
 import hashlib
 import hmac
@@ -282,6 +283,7 @@ history_persist_last_save_wall: float = 0.0
 history_io_lock = Lock()
 history_db_lock = Lock()
 history_db_conn = None
+history_db_initialized_conn = None
 history_db_path: str | None = None
 history_storage_notice_lock = Lock()
 history_storage_pending_notice: dict | None = None
@@ -348,9 +350,8 @@ AUTH_CFG: dict = {
 AUTH_SESSION_COOKIE = "rid_auth"
 AUTH_SESSION_TTL_SEC = 30 * 60
 auth_session_lock = Lock()
-auth_sso_lock = Lock()
-auth_passkey_lock = Lock()
-api_token_lock = Lock()
+auth_config_lock = Lock()
+config_io_lock = threading.RLock()
 auth_sessions: dict[str, float] = {}
 auth_session_secret = secrets.token_hex(16)
 PASSKEY_CHALLENGE_TTL_SEC = 5 * 60
@@ -820,6 +821,14 @@ def _html_escape(text: str, *, quote: bool = True) -> str:
         out = out.replace('"', "&quot;").replace("'", "&#39;")
     return out
 
+def _local_page_destination(value) -> str:
+    path = str(value or "/")
+    if not path.startswith("/") or path.startswith("//") or "\\" in path:
+        return "/"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        return "/"
+    return path
+
 def _markdown_inline_html(text: str) -> str:
     escaped = _html_escape(text)
 
@@ -898,6 +907,10 @@ def _markdown_to_html(md: str) -> str:
 
 def _load_eula_markdown() -> str:
     md_path = _app_file_path(EULA_MARKDOWN_FILE)
+    if not os.path.isfile(md_path):
+        package_dir = getattr(globals().get("RUNTIME_CONTEXT"), "package_dir", None)
+        if package_dir:
+            md_path = os.path.join(package_dir, "..", "..", EULA_MARKDOWN_FILE)
     if os.path.exists(md_path):
         try:
             with open(md_path, "r", encoding="utf-8") as f:
@@ -966,6 +979,10 @@ def _sanitize_track(raw) -> list[dict]:
     return out
 
 
+def _track_sample_order(sample: dict) -> tuple[int, int]:
+    return (sample.get("timestamp_ms") or 0, sample.get("receive_time_ms") or 0)
+
+
 def _sanitize_track_samples(raw) -> list[dict]:
     out: list[dict] = []
     if not isinstance(raw, list):
@@ -1004,10 +1021,7 @@ def _sanitize_track_samples(raw) -> list[dict]:
             "source": str(it.get("source") or ""),
             "coordinate_system": str(it.get("coordinate_system") or "WGS84"),
         })
-    out.sort(key=lambda x: (
-        int(x.get("timestamp_ms") or 0),
-        int(x.get("receive_time_ms") or 0),
-    ))
+    out.sort(key=_track_sample_order)
     limit = _track_store_points_limit()
     if len(out) > limit:
         out = out[-limit:]
@@ -1119,34 +1133,32 @@ def _track_store_append_sample(store: dict, sample: dict) -> bool:
     if not items:
         return False
     item = items[0]
-    seq = _sanitize_track_samples(list(store.get(track_type) or []))
+    # Track stores contain normalized samples in time order. Each caller owns
+    # its store or holds state_lock while updating it.
+    seq = store.setdefault(track_type, [])
+    limit = _track_store_points_limit()
+    if len(seq) > limit:
+        del seq[:-limit]
     item_key = _track_sample_dedup_key(item)
     if seq:
         last = seq[-1]
-        if _track_sample_dedup_key(last) == item_key:
-            if (item.get("receive_time_ms") or 0) >= (last.get("receive_time_ms") or 0):
-                seq[-1] = item
-                store[track_type] = seq
-                store[f"last_{track_type}"] = dict(item)
-                return True
-            return False
-        if (
-            abs(float(last.get("lat") or 0.0) - float(item["lat"])) < 1e-7
-            and abs(float(last.get("lon") or 0.0) - float(item["lon"])) < 1e-7
+        same_point = (
+            abs(last["lat"] - item["lat"]) < 1e-7
+            and abs(last["lon"] - item["lon"]) < 1e-7
             and (last.get("timestamp_ms") == item.get("timestamp_ms") or item.get("timestamp_ms") is None)
-        ):
-            if (item.get("receive_time_ms") or 0) >= (last.get("receive_time_ms") or 0):
-                seq[-1] = item
-                store[track_type] = seq
-                store[f"last_{track_type}"] = dict(item)
-                return True
-            return False
-    seq.append(item)
-    limit = _track_store_points_limit()
+        )
+        if _track_sample_dedup_key(last) == item_key or same_point:
+            if (item.get("receive_time_ms") or 0) < (last.get("receive_time_ms") or 0):
+                return False
+            seq.pop()
+    if seq and _track_sample_order(item) < _track_sample_order(seq[-1]):
+        index = bisect_right(seq, _track_sample_order(item), key=_track_sample_order)
+        seq.insert(index, item)
+    else:
+        seq.append(item)
     if len(seq) > limit:
-        seq = seq[-limit:]
-    store[track_type] = seq
-    store[f"last_{track_type}"] = dict(item)
+        del seq[:-limit]
+    store[f"last_{track_type}"] = dict(seq[-1])
     return True
 
 
@@ -1218,9 +1230,12 @@ def _track_store_from_import_payload(
 
 def _track_store_primary(store: dict, track_type: str = "aircraft") -> list[dict]:
     clean = _sanitize_tracks(store)
-    seq = clean.get(track_type) if isinstance(clean, dict) else []
+    return _track_primary_points(clean.get(track_type) or [], track_type)
+
+
+def _track_primary_points(seq: list[dict], track_type: str) -> list[dict]:
     out: list[dict] = []
-    for item in list(seq or []):
+    for item in seq:
         try:
             ts_ms = item.get("timestamp_ms")
             recv_ms = item.get("receive_time_ms")
@@ -1440,7 +1455,8 @@ def _history_hex_text_to_bytes(raw_hex: str) -> bytes:
     return bytes(int(p, 16) for p in pairs)
 
 def _history_db_close_locked() -> None:
-    global history_db_conn, history_db_path
+    global history_db_conn, history_db_path, history_db_initialized_conn
+    history_db_initialized_conn = None
     if history_db_conn is not None:
         try:
             history_db_conn.close()
@@ -1470,9 +1486,12 @@ def _history_db_conn(path: str | None = None):
         return conn
 
 def _history_storage_init(path: str | None = None) -> str:
+    global history_db_initialized_conn
     db_path = os.path.abspath(str(path or HISTORY_STORE_PATH or _history_store_default_path()))
     conn = _history_db_conn(db_path)
     with history_db_lock:
+        if history_db_initialized_conn is conn:
+            return db_path
         conn.execute(
             "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
         )
@@ -1514,6 +1533,7 @@ def _history_storage_init(path: str | None = None) -> str:
             "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)",
             ("summary_json", json.dumps({"version": HISTORY_STORAGE_EXPORT_VERSION, "items": []}, ensure_ascii=False, separators=(",", ":"))),
         )
+        history_db_initialized_conn = conn
     return db_path
 
 def _history_storage_read_summary(path: str | None = None) -> dict:
@@ -1918,12 +1938,10 @@ def _history_summary_apply_parsed_packet(record: dict, packet: dict) -> None:
     ):
         if src_key in sys_loc and sys_loc.get(src_key) is not None:
             record[key] = sys_loc.get(src_key)
-    for key in NEW_FW_DETAIL_KEYS:
-        if key in meta:
-            record[key] = meta.get(key)
-    for key in ("rid_format", "dji_rid_kind", "kind", "parse_note", "enterprise_model", "operator_positions", "raw_coords"):
-        if key in meta:
-            record[key] = meta.get(key)
+    _copy_new_fw_detail(record, meta)
+    if meta.get("enterprise_model") is not None:
+        record["enterprise_model"] = meta["enterprise_model"]
+    _apply_decoded_role_positions(record, loc, sys_loc, meta)
     try:
         wall_ts = float(packet.get("_wall_ts") or 0.0)
     except Exception:
@@ -1934,38 +1952,16 @@ def _history_summary_apply_parsed_packet(record: dict, packet: dict) -> None:
     track_store = record.get("tracks")
     if not isinstance(track_store, dict):
         track_store = _sanitize_tracks(record.get("track") or [])
-    try:
-        lat_f = float(loc.get("lat"))
-        lon_f = float(loc.get("lon"))
-    except Exception:
-        lat_f = None
-        lon_f = None
-    if lat_f is not None and lon_f is not None and (-90.0 <= lat_f <= 90.0) and (-180.0 <= lon_f <= 180.0) and not (abs(lat_f) < 0.001 and abs(lon_f) < 0.001):
-        sample = {
-            "sample_type": "aircraft",
-            "track_type": "aircraft",
-            "sn": str(record.get("sn") or "") or None,
-            "uas_id": record.get("uas_id"),
-            "lat": round(lat_f, 7),
-            "lon": round(lon_f, 7),
-            "alt": record.get("alt"),
-            "speed": record.get("speed"),
-            "direction": record.get("move_dir"),
-            "timestamp_ms": loc.get("timestamp_ms"),
-            "receive_time_ms": int(float(wall_ts or time.time()) * 1000.0),
-            "packet_hash": str(packet.get("hex") or "")[:128],
-            "source": "history_db_parsed",
-            "coordinate_system": "WGS84",
-        }
-        if _track_store_append_sample(track_store, sample):
-            record["tracks"] = track_store
-            record["track"] = _track_store_primary(track_store, "aircraft")
-            last_aircraft = track_store.get("last_aircraft")
-            if isinstance(last_aircraft, dict):
-                try:
-                    record["track_updated_wall_ts"] = float((last_aircraft.get("receive_time_ms") or last_aircraft.get("timestamp_ms") or 0) / 1000.0)
-                except Exception:
-                    record["track_updated_wall_ts"] = wall_ts or None
+    receive_time_ms = int((wall_ts or time.time()) * 1000)
+    packet_hash = str(packet.get("hex") or "")[:128]
+    for sample in _track_samples_from_decoded(parsed, receive_time_ms, packet_hash):
+        _track_store_append_sample(track_store, sample)
+    record["tracks"] = track_store
+    record["track"] = _track_primary_points(track_store["aircraft"], "aircraft")
+    last_aircraft = track_store.get("last_aircraft")
+    if last_aircraft:
+        stamp = last_aircraft.get("receive_time_ms") or last_aircraft.get("timestamp_ms")
+        record["track_updated_wall_ts"] = stamp / 1000.0 if stamp else None
 
 def _history_storage_delete_sn(sn: str, path: str | None = None) -> None:
     target_sn = str(sn or "").strip()
@@ -2329,75 +2325,21 @@ def _history_disk_items_locked(*, include_all_raw_packets: bool = True) -> list[
             if include_all_raw_packets and HISTORY_STORE_PATH
             else list(e.get("raw_packets") or [])[-HISTORY_RAW_PACKET_SNAPSHOT_LIMIT:]
         )
-        items.append({
+        item = {key: e.get(key) for key in HISTORY_DETAIL_KEYS}
+        item.update({
             "sn": sn,
-            "src_mac": e.get("src_mac"),
-            "id_type": e.get("id_type"),
             "uas_id": _uas_id_clean(e.get("uas_id")),
-            "kind": e.get("kind"),
-            "format": e.get("format"),
-            "rid_format": e.get("rid_format"),
-            "dji_rid_kind": e.get("dji_rid_kind"),
-            "sub_format": e.get("sub_format"),
-            "parse_level": e.get("parse_level"),
-            "confidence": e.get("confidence"),
-            "coordinate_system": e.get("coordinate_system"),
-            "warnings": e.get("warnings"),
-            "parse_note": e.get("parse_note"),
-            "raw_vendor": e.get("raw_vendor"),
             "model": _resolve_model_name(sn, e.get("scan_type"), e.get("model")),
-            "last_ch": e.get("last_ch"),
             "ch_assumed": bool(e.get("ch_assumed")),
-            "lat": e.get("lat"),
-            "lon": e.get("lon"),
-            "alt": e.get("alt"),
-            "speed": e.get("speed"),
-            "vspeed": e.get("vspeed"),
-            "pilot_lat": e.get("pilot_lat"),
-            "pilot_lon": e.get("pilot_lon"),
-            "pilot_loc_type": e.get("pilot_loc_type"),
-            "pilot_loc_type_text": e.get("pilot_loc_type_text"),
-            "rssi": e.get("rssi"),
-            "move_dir": e.get("move_dir"),
-            "ssid": e.get("ssid"),
-            "gb_data_type": e.get("gb_data_type"),
-            "gb_version_raw": e.get("gb_version_raw"),
-            "gb_data_len": e.get("gb_data_len"),
-            "gb_header": e.get("gb_header"),
-            "gb_basic_like": e.get("gb_basic_like"),
-            "dji_dynamic": e.get("dji_dynamic"),
-            "reg_mark": e.get("reg_mark"),
-            "status": e.get("status"),
-            "coord_type": e.get("coord_type"),
-            "coord_sys": e.get("coord_sys"),
-            "coord_sys_text": e.get("coord_sys_text"),
-            "home_lat": e.get("home_lat"),
-            "home_lon": e.get("home_lon"),
-            "aux_lat": e.get("aux_lat"),
-            "aux_lon": e.get("aux_lon"),
-            "pos_a_lat": e.get("pos_a_lat"),
-            "pos_a_lon": e.get("pos_a_lon"),
-            "pos_b_lat": e.get("pos_b_lat"),
-            "pos_b_lon": e.get("pos_b_lon"),
-            "operator_positions": e.get("operator_positions"),
-            "raw_coords": e.get("raw_coords"),
-            "aircraft_position": e.get("aircraft_position"),
-            "tracks": _empty_track_store(),
-            "marker_offset": e.get("marker_offset"),
-            "capture_type": e.get("capture_type"),
             "firmware_type": _firmware_type_key(e.get("firmware_type")),
-            "last_capture_wall_ts": e.get("last_capture_wall_ts"),
-            "raw_packets": raw_packets,
             "scan_type": _scan_type_key(e.get("scan_type")),
-            "track": [],
-            "track_updated_wall_ts": e.get("track_updated_wall_ts"),
-            "first_seen_wall_ts": e.get("first_seen_wall_ts"),
-            "last_seen_wall_ts": e.get("last_seen_wall_ts"),
             "pkt_count_total": int(e.get("pkt_count_total") or 0),
             "notify_first_online_sent": bool(e.get("notify_first_online_sent")),
-            "notify_last_wall_ts": e.get("notify_last_wall_ts"),
-            "last_online_duration_sec": e.get("last_online_duration_sec"),
+            "raw_packets": raw_packets,
+            "tracks": _empty_track_store(),
+            "track": [],
         })
+        items.append(item)
     items.sort(key=lambda x: (-(x.get("last_seen_wall_ts") or 0.0), x.get("sn") or ""))
     return items
 
@@ -2623,6 +2565,7 @@ HISTORY_DETAIL_KEYS = (
     "operation_state","operation_state_text",
     "coord_sys","coord_sys_text",
     "horizontal_accuracy","vertical_accuracy","speed_accuracy",
+    "horizontal_accuracy_text","vertical_accuracy_text","speed_accuracy_text",
     "timestamp_ms","timestamp_accuracy","timestamp_accuracy_text",
     "home_lat","home_lon","aux_lat","aux_lon",
     "pos_a_lat","pos_a_lon","pos_b_lat","pos_b_lon",
@@ -3014,14 +2957,19 @@ def _runtime_resource_path(*parts: str) -> str:
     return os.path.abspath(os.path.join(os.getcwd(), "resources", *parts))
 
 def _write_json_file(path: str, payload: dict) -> None:
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    os.replace(tmp_path, path)
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp:
+            json.dump(payload, tmp, ensure_ascii=False, indent=2)
+            tmp.write("\n")
+        if os.path.exists(path):
+            shutil.copymode(path, tmp_path)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
 def _ensure_runtime_json_files(config_path: str | None, history_path: str | None, *, config_locked: bool) -> None:
     if config_path and (not os.path.exists(config_path)) and (not config_locked):
@@ -3112,6 +3060,10 @@ def _cfg_preferred_iface_from_cfg(cfg: dict | None) -> str | None:
         return None
 
 def load_app_config(path: str | None) -> dict:
+    with config_io_lock:
+        return _load_app_config_locked(path)
+
+def _load_app_config_locked(path: str | None) -> dict:
     if not path:
         _set_oobe_required("配置路径为空，使用默认配置", True)
         return default_app_config()
@@ -3121,7 +3073,7 @@ def load_app_config(path: str | None) -> dict:
         raw = _config_load_raw(path)
         cfg = _apply_portable_defaults(_deep_merge_dict(default_app_config(), raw))
         try:
-            shutil.copy2(path, rb_path)
+            _write_json_file(rb_path, raw)
         except Exception as e:
             _log(f"[WARN] 配置回滚副本刷新失败: {e}")
         if not _cfg_preferred_iface_from_cfg(cfg):
@@ -3175,38 +3127,16 @@ def load_app_config(path: str | None) -> dict:
 def save_app_config(path: str | None, cfg: dict) -> tuple[bool, str]:
     if not path:
         return False, "missing config path"
-    tmp_path = path + ".tmp"
-    try:
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-        os.replace(tmp_path, path)
-        # Keep a rollback snapshot in sync for self-protection.
-        rb_path = path + CONFIG_ROLLBACK_SUFFIX
-        rb_tmp = rb_path + ".tmp"
+    with config_io_lock:
         try:
-            with open(rb_tmp, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, ensure_ascii=False, indent=2)
-                f.write("\n")
-            os.replace(rb_tmp, rb_path)
-        except Exception as e:
-            try:
-                if os.path.exists(rb_tmp):
-                    os.remove(rb_tmp)
-            except Exception:
-                pass
-            _log(f"[WARN] 配置回滚副本写入失败: {e}")
-        return True, path
-    except Exception as e:
+            _write_json_file(path, cfg)
+        except Exception as exc:
+            return False, str(exc)
         try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except Exception:
-            pass
-        return False, str(e)
+            _write_json_file(path + CONFIG_ROLLBACK_SUFFIX, cfg)
+        except Exception as exc:
+            _log(f"[WARN] 配置回滚副本写入失败: {exc}")
+    return True, path
 
 def create_config_backup(path: str | None, tag: str = "save") -> tuple[bool, str]:
     if not path:

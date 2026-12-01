@@ -619,27 +619,13 @@ def _rid_vendor_starts(vendor: bytes) -> bool:
 def _find_dji_vendor_payloads(data: bytes) -> list[bytes]:
     raw = bytes(data or b"")
     out: list[bytes] = []
-    seen: set[int] = set()
-    idx = 0
+    start = 0
     while True:
-        pos = raw.find(DJI_RID_VENDOR_PREFIX, idx)
+        pos = raw.find(DJI_RID_VENDOR_PREFIX, start)
         if pos < 0:
             break
-        if pos not in seen:
-            seen.add(pos)
-            out.append(raw[pos:])
-        idx = pos + 1
-    if out:
-        return out
-    idx = 0
-    while True:
-        pos = raw.find(ODID_OUI, idx)
-        if pos < 0:
-            break
-        if pos + 4 <= len(raw) and int(raw[pos + 3]) == DJI_RID_VENDOR_TYPE and pos not in seen:
-            seen.add(pos)
-            out.append(raw[pos:])
-        idx = pos + 1
+        out.append(raw[pos:])
+        start = pos + len(DJI_RID_VENDOR_PREFIX)
     return out
 
 
@@ -1222,8 +1208,6 @@ def _parse_gb_vendor(vendor: bytes, ssid_sn: str | None = None) -> dict:
 def parse_gb46750_2025(data: bytes, ssid: str | None = None) -> dict:
     raw = bytes(data or b"")
     candidates = _find_dji_vendor_payloads(raw)
-    if _rid_vendor_starts(raw):
-        candidates.insert(0, raw)
     for vendor in candidates:
         if _rid_vendor_is_gb_candidate(vendor):
             return _parse_gb_vendor(vendor, ssid)
@@ -1301,6 +1285,8 @@ def parse_legacy_odid_payload(data: bytes, ssid: str | None = None) -> dict:
             alt=loc.get("alt_geodetic"),
         )
         if aircraft:
+            for key in ("speed_ms", "vspeed_ms", "direction_deg"):
+                aircraft[key] = loc.get(key)
             raw_coords.append(aircraft)
     if sys_loc.get("pilot_lat") is not None and sys_loc.get("pilot_lon") is not None:
         operator = _rid_coord(
@@ -1312,6 +1298,8 @@ def parse_legacy_odid_payload(data: bytes, ssid: str | None = None) -> dict:
             alt=sys_loc.get("pilot_alt"),
         )
         if operator:
+            operator["position_type"] = sys_loc.get("pilot_loc_type")
+            operator["position_type_text"] = sys_loc.get("pilot_loc_type_text")
             raw_coords.append(operator)
     operator_positions = _rid_dedup_coords([operator] if operator else [])
     if not sub_format:
@@ -1374,8 +1362,6 @@ def parse_rid_payloads(
     tracks: dict[str, dict[str, list[dict]]] = {}
     candidates: list[tuple[str, bytes]] = []
     if mode_key in ("auto", "gb46750_2025"):
-        if _rid_vendor_starts(raw):
-            candidates.append(("gb46750_2025", raw))
         for vendor in _find_dji_vendor_payloads(raw):
             vendor_bytes = bytes(vendor or b"")
             if vendor_bytes and _rid_vendor_is_gb_candidate(vendor_bytes):

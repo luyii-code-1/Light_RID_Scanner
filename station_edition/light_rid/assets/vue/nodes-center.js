@@ -7131,19 +7131,20 @@ Expected function or array of functions, received type ${typeof value}.`
     return String(value);
   }
   function numValue(value, fallback = Number.NEGATIVE_INFINITY) {
+    if (value == null || value === "") return fallback;
     const out = Number(value);
     return Number.isFinite(out) ? out : fallback;
   }
   function fmtPct(value) {
-    const out = Number(value);
+    const out = numValue(value);
     return Number.isFinite(out) ? `${out.toFixed(1)}%` : "—";
   }
   function fmtTemp(value) {
-    const out = Number(value);
+    const out = numValue(value);
     return Number.isFinite(out) ? `${out.toFixed(1)}°C` : "—";
   }
   function fmtMs(value) {
-    const out = Number(value);
+    const out = numValue(value);
     return Number.isFinite(out) ? `${Math.round(out)}ms` : "—";
   }
   function fmtTime(value) {

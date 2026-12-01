@@ -81,6 +81,11 @@ class RidParserRoleTests(unittest.TestCase):
         cls.ns = parser_namespace()
         cls.common_ns = common_namespace()
         cls.process_ns = process_namespace()
+        db_dir = tempfile.TemporaryDirectory(prefix="rid_parser_tests_")
+        cls.addClassCleanup(db_dir.cleanup)
+        for name, ns in (("parser", cls.ns), ("common", cls.common_ns), ("process", cls.process_ns)):
+            ns["HISTORY_STORE_PATH"] = os.path.join(db_dir.name, name + ".db")
+            cls.addClassCleanup(ns["_history_db_close_locked"])
 
     def test_legacy_odid_result_roles_are_message_type_based(self):
         result = self.ns["parse_rid_payload"](LEGACY_ODID_RAW, "auto")
@@ -111,6 +116,10 @@ class RidParserRoleTests(unittest.TestCase):
         operator = result["operator_positions"][0]
         self.assertEqual(decoded["system"]["pilot_lat"], operator["lat"])
         self.assertEqual(decoded["system"]["pilot_lon"], operator["lon"])
+        self.assertEqual(decoded["location"]["speed_ms"], 5.5)
+        self.assertEqual(decoded["location"]["vspeed_ms"], 0.0)
+        self.assertEqual(decoded["system"]["pilot_loc_type"], 1)
+        self.assertEqual(decoded["system"]["pilot_loc_type_text"], "live_gnss")
         self.assertEqual(decoded["metadata"]["aircraft_position"], result["aircraft_position"])
         self.assertEqual(decoded["metadata"]["operator_positions"], result["operator_positions"])
 
@@ -158,6 +167,11 @@ class RidParserRoleTests(unittest.TestCase):
         self.assertEqual([x["track_type"] for x in result["track_samples"]], ["aircraft", "operator"])
         self.assertEqual(result["decoded"]["location"]["lat"], result["aircraft_position"]["lat"])
         self.assertEqual(result["decoded"]["system"]["pilot_lat"], result["operator_positions"][0]["lat"])
+
+    def test_single_gb_body_is_counted_once(self):
+        result = parse_rid_payloads(GB46750_STANDARD_SAMPLE, "auto")
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(len(result["track_samples"]), 2)
 
     def test_multi_packet_parser_accumulates_all_samples(self):
         payload = LEGACY_ODID_RAW + GB46750_STANDARD_SAMPLE + GB46750_STANDARD_SAMPLE

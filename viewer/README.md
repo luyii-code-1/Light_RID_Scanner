@@ -18,6 +18,7 @@ The live/history UI is built from the same Station page template used by `statio
 - `/nodes`: node manager with add/edit/test/delete, basic info cards, load cards and charts, scan counts, one-click remote SSO URL creation, and batch restart/model-database update actions.
 - Live refresh fetches enabled nodes concurrently and merges duplicate aircraft by `SN`; when multiple base stations see the same aircraft, the merged card includes `发现的基站:{name1}{name2}` and conflicting fields prefer the strongest RSSI version.
 - History aggregation is available from `/settings`. It pulls all enabled station snapshots/tracks, merges duplicate aircraft onto one timeline, stores the result in `viewer/cfg.db`, and defaults to a 24-hour cache TTL.
+- If a station times out or reports a transient server error, its last observations are marked offline for up to 60 seconds after the last successful fetch. A successful empty snapshot clears those observations immediately. A failed history refresh preserves the previous complete cache.
 
 Each station node should expose the `station_edition` token API, especially:
 

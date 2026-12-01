@@ -4,13 +4,12 @@ import {
   Fragment,
   h,
   nextTick,
-  reactive,
+  shallowReactive,
 } from "vue";
 
-const appState = reactive({
+const appState = shallowReactive({
   mounted: false,
   page: "live",
-  loading: false,
   tableRows: [],
   liveRows: [],
 });
@@ -84,19 +83,18 @@ function stopPropagationEvent(event) {
 }
 
 function updateSummary(rows) {
-  const list = normalizeRows(rows);
-  const live = list.filter((row) => row && !row.lost).length;
+  const live = rows.filter((row) => !row.lost).length;
   const totalEl = qs("n-total");
   const liveEl = qs("n-live");
   const lostEl = qs("n-lost");
-  if (totalEl) totalEl.textContent = String(list.length);
+  if (totalEl) totalEl.textContent = String(rows.length);
   if (liveEl) liveEl.textContent = String(live);
-  if (lostEl) lostEl.textContent = String(list.length - live);
+  if (lostEl) lostEl.textContent = String(rows.length - live);
 }
 
 function updateLatestDroneMap(rows) {
   const next = {};
-  normalizeRows(rows).forEach((row) => {
+  rows.forEach((row) => {
     const sn = String((row && row.sn) || "");
     if (sn) {
       next[sn] = row;
@@ -109,7 +107,7 @@ function updateLiveCount(rows) {
   const countEl = qs("live-card-count");
   if (countEl) {
     const liveRecentRows = fn("liveRecentRows", (items) => normalizeRows(items));
-    countEl.textContent = String(normalizeRows(liveRecentRows(rows)).length);
+    countEl.textContent = String(liveRecentRows(rows).length);
   }
 }
 
@@ -143,14 +141,13 @@ function consumeAppUpdateNotice(payload) {
 }
 
 function afterTableRender(rows) {
-  const list = normalizeRows(rows);
   nextTick(() => {
     fn("syncTableSelectionUi", () => {})();
-    fn("refreshTrackMgrOptions", () => {})(list);
-    fn("refreshActiveInfoCard", () => {})(list);
+    fn("refreshTrackMgrOptions", () => {})(rows);
+    fn("refreshActiveInfoCard", () => {})(rows);
     fn("applyTableSortUi", () => {})();
   });
-  fn("renderMapMiniList", () => {})(list);
+  fn("renderMapMiniList", () => {})(rows);
 }
 
 function tableCell(sn, field, text, extraClass, cellClass, cellStyle) {
@@ -501,8 +498,6 @@ const LiveCardsRoot = {
     const focusLiveAircraft = fn("focusLiveAircraft", () => {});
     const fmt = fn("fmt", fmtFallback);
     const fmtAge = fn("fmtAge", (age) => (age == null ? "N/A" : String(age)));
-    let rowClickTimer = null;
-
     const rows = computed(() => {
       const list = normalizeRows(liveRecentRows(sourceRows.value));
       return list.sort((left, right) => {
@@ -567,18 +562,11 @@ const LiveCardsRoot = {
       if (!sn) {
         return;
       }
-      if (rowClickTimer) {
-        clearTimeout(rowClickTimer);
-        rowClickTimer = null;
-      }
-      rowClickTimer = setTimeout(() => {
-        rowClickTimer = null;
-        if (page.value === "history") {
-          focusHistoryAircraft(sn);
-          return;
-        }
+      if (page.value === "history") {
+        focusHistoryAircraft(sn);
+      } else {
         focusLiveAircraft(sn);
-      }, 220);
+      }
     }
 
     return {
@@ -774,7 +762,6 @@ function installBridge() {
 
   if (legacyFns.onData) {
     window.onData = function onDataBridge(payload) {
-      appState.loading = !!(payload && payload.meta && payload.meta.viewer_loading);
       consumeAppUpdateNotice(payload);
       return legacyFns.onData(payload);
     };

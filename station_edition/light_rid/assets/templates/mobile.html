@@ -396,6 +396,7 @@ button{touch-action:manipulation}
     follow: true,
     ws: null,
     reconnectTimer: null,
+    heartbeatTimer: null,
     details: {},
     tracks: {},
     loading: {
@@ -406,6 +407,10 @@ button{touch-action:manipulation}
       map: true
     },
     hasData: false,
+    logRequestPending: false,
+    lastLogRequest: 0,
+    logError: "",
+    detailRequest: 0,
     detailLoadingSn: "",
     detailErrorSn: "",
     detailError: ""
@@ -662,7 +667,7 @@ button{touch-action:manipulation}
       btn.classList.toggle("active", btn.getAttribute("data-panel") === panel);
     });
     if(panel === "detail") renderDetail();
-    if(panel === "log") renderLogs();
+    if(panel === "log") refreshLogs(true);
     setTimeout(function(){ if(map) map.invalidateSize(false); }, 60);
   }
   function filteredRows(){
@@ -743,7 +748,7 @@ button{touch-action:manipulation}
       if(body) body.innerHTML = loadingHtml("正在加载详情", "读取实时字段和轨迹点", true);
       return;
     }
-    var detail = state.details[sn] || row;
+    var detail = Object.assign({}, state.details[sn], row);
     var trackInfo = state.tracks[sn] || {};
     qs("detail-title").textContent = displaySn(row);
     if(state.detailErrorSn === sn && state.detailError){
@@ -782,6 +787,23 @@ button{touch-action:manipulation}
     }
     if(body) body.innerHTML = html;
   }
+  async function refreshLogs(force){
+    if(state.logRequestPending || (!force && Date.now() - state.lastLogRequest < 5000)) return;
+    state.logRequestPending = true;
+    state.lastLogRequest = Date.now();
+    try{
+      var data = await fetchJson("/api/logs/view?type=scan&limit=60");
+      if(!Array.isArray(data.items)) throw new Error("日志响应缺少记录");
+      state.logs = data.items;
+      state.logError = "";
+    }catch(e){
+      state.logError = String(e && e.message || e);
+    }finally{
+      state.logRequestPending = false;
+      state.loading.logs = false;
+      renderLogs();
+    }
+  }
   function renderLogs(){
     var box = qs("log-list");
     var logs = state.logs.slice(-60);
@@ -796,7 +818,7 @@ button{touch-action:manipulation}
       return;
     }
     setBusy(box, false);
-    qs("log-sub").textContent = logs.length ? ("最近 " + logs.length + " 条") : "暂无日志";
+    qs("log-sub").textContent = state.logError || (logs.length ? ("最近 " + logs.length + " 条") : "暂无日志");
     if(!logs.length){
       box.innerHTML = '<div class="empty-state"><strong>暂无日志</strong><span>等待扫描输出</span></div>';
       return;
@@ -954,6 +976,12 @@ button{touch-action:manipulation}
   async function selectSn(sn, openDetail){
     sn = String(sn || "");
     if(!sn) return;
+    var request = ++state.detailRequest;
+    if(state.selectedSn !== sn){
+      clearTrackLayers();
+      state.details = {};
+      state.tracks = {};
+    }
     state.selectedSn = sn;
     state.detailLoadingSn = sn;
     state.detailErrorSn = "";
@@ -965,37 +993,41 @@ button{touch-action:manipulation}
     if(openDetail) setPanel("detail");
     setMapLoading(true, "轨迹加载中", "正在读取目标详情");
     try{
-      var data = await fetchJson("/api/drones/get?sn=" + encodeURIComponent(sn));
+      var data = await fetchJson("/api/drones/get?include_tracks=1&sn=" + encodeURIComponent(sn));
+      if(request !== state.detailRequest) return;
       if(data && data.item) state.details[sn] = data.item;
       state.tracks[sn] = {track_count:Number(data.track_count || 0)};
       drawTracks(sn, data);
     }catch(e){
-      state.detailErrorSn = sn;
-      state.detailError = String(e && e.message ? e.message : e);
+      if(request === state.detailRequest){
+        state.detailErrorSn = sn;
+        state.detailError = String(e && e.message ? e.message : e);
+      }
     }finally{
-      state.loading.detail = false;
-      state.detailLoadingSn = "";
-      setMapLoading(false);
-      renderDetail();
+      if(request === state.detailRequest){
+        state.loading.detail = false;
+        state.detailLoadingSn = "";
+        setMapLoading(false);
+        renderDetail();
+      }
     }
   }
   function onData(data){
+    if(!data || !Array.isArray(data.drones)) return;
     state.hasData = true;
     state.loading.summary = false;
     state.loading.list = false;
-    state.loading.logs = false;
     state.meta = (data && data.meta) || {};
     syncMapApiRisk();
     applyTileLayer();
     state.rows = Array.isArray(data && data.drones) ? data.drones.slice() : [];
     state.mapRows = Array.isArray(data && data.map_drones) ? data.map_drones.slice() : [];
-    state.logs = Array.isArray(data && data.logs) ? data.logs.slice() : [];
     renderSummary(data || {});
     renderList();
-    renderLogs();
+    if(state.panel === "log") refreshLogs(false);
     if(state.panel === "detail") renderDetail();
     renderMap();
-    setMapLoading(false);
+    if(!state.loading.detail) setMapLoading(false);
   }
   function connect(){
     clearTimeout(state.reconnectTimer);
@@ -1014,8 +1046,14 @@ button{touch-action:manipulation}
       state.reconnectTimer = setTimeout(connect, 2000);
       return;
     }
-    state.ws.onopen = function(){ setWs(true, "实时"); };
+    state.ws.onopen = function(){
+      setWs(true, "实时");
+      state.heartbeatTimer = setInterval(function(){
+        if(state.ws.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify({kind:"ping", id:"mobile"}));
+      }, 30000);
+    };
     state.ws.onclose = function(){
+      clearInterval(state.heartbeatTimer);
       setWs(false, "重连");
       if(!state.hasData){
         state.loading.list = true;
@@ -1071,7 +1109,7 @@ button{touch-action:manipulation}
       if(!state.selectedSn) return;
       try{ await navigator.clipboard.writeText(state.selectedSn); }catch(_e){}
     });
-    qs("btn-desktop").addEventListener("click", function(){ location.href = "/"; });
+    qs("btn-desktop").addEventListener("click", function(){ location.href = "/?desktop=1"; });
     qs("btn-log-bottom").addEventListener("click", function(){
       var box = qs("log-list");
       box.scrollTop = box.scrollHeight;

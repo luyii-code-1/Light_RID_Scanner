@@ -55,6 +55,7 @@ def _packet_clone_for_parse(pkt):
 def _packet_parse_drop_one() -> bool:
     try:
         packet_parse_queue.get_nowait()
+        packet_parse_queue.task_done()
         return True
     except queue.Empty:
         return False
@@ -71,7 +72,7 @@ def _enqueue_packet_for_parse(pkt) -> None:
         except queue.Full:
             dropped = _packet_parse_drop_one()
             if not dropped:
-                return
+                continue
             packet_parse_drop_count += 1
             if packet_parse_drop_count == 1 or (packet_parse_drop_count % 50) == 0:
                 _log(
@@ -94,6 +95,7 @@ def _packet_parse_worker_loop() -> None:
             if DEBUG_MODE:
                 _scan(f"[ERR] parse worker: {ex}")
         finally:
+            packet_parse_queue.task_done()
             with packet_parse_active_lock:
                 packet_parse_active_count = max(0, packet_parse_active_count - 1)
             _packet_parse_diag_note_parse((time.perf_counter() - started_at) * 1000.0, queue_depth=queue_depth)

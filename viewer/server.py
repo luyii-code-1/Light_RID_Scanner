@@ -41,7 +41,7 @@ from viewer.aggregation import (
 from viewer.nodes_ui import build_nodes_page
 from viewer.paths import APP_NAME, APP_VERSION, ASSETS_DIR, DEFAULT_DB, DEFAULT_HOST, DEFAULT_PORT, EULA_PATH
 from viewer.settings_ui import build_settings_page
-from viewer.station_ui import build_station_viewer_page
+from viewer.station_ui import build_station_viewer_page, build_viewer_login_page
 from viewer.storage import ConfigStore, SESSION_TTL_SEC, normalize_base_url, verify_secret
 
 
@@ -217,12 +217,29 @@ def _viewer_config_payload(store: ConfigStore) -> dict[str, Any]:
     }
 
 
+def _track_response(payload: dict[str, Any], query: dict[str, list[str]]) -> dict[str, Any]:
+    if not payload.get("ok") or "tracks" not in payload:
+        return payload
+    try:
+        limit = int((query.get("limit") or ["0"])[0])
+    except ValueError:
+        limit = 0
+    tracks = payload["tracks"]
+    if limit > 0:
+        tracks = {kind: points[-limit:] for kind, points in tracks.items()}
+    kind = (query.get("track_type") or ["aircraft"])[0]
+    track = tracks.get(kind, tracks["aircraft"])
+    return dict(payload, tracks=tracks, track=track, track_count=len(track), count=len(track),
+                count_total=len(payload["tracks"].get(kind, payload["tracks"]["aircraft"])))
+
+
 def _node_candidate_from_body(store: ConfigStore, body: dict[str, Any]) -> dict[str, Any]:
     node_id = int(body.get("id") or 0)
     base_url = normalize_base_url(str(body.get("base_url") or body.get("url") or ""))
     token = str(body.get("token") or "")
-    if node_id and token == "" and not bool(body.get("clear_token")):
-        existing = next((n for n in store.list_nodes(reveal_token=True) if int(n.get("id") or 0) == node_id), None)
+    if not token and not body.get("clear_token"):
+        existing = next((n for n in store.list_nodes(reveal_token=True)
+                         if n["base_url"] == base_url and (not node_id or n["id"] == node_id)), None)
         if existing:
             token = str(existing.get("token") or "")
     name = str(body.get("name") or "").strip() or urllib.parse.urlparse(base_url).netloc
@@ -243,12 +260,16 @@ def _markdown_to_basic_html(text: str) -> str:
     return "\n".join(blocks)
 
 
+def _page_destination(target: str) -> str:
+    return target if target in ("/", "/index.html", "/nodes", "/settings", "/eula", "/eula.html") else "/"
+
+
 def _build_eula_page(next_path: str = "/") -> str:
     try:
         text = EULA_PATH.read_text(encoding="utf-8")
     except Exception:
         text = "Light RID Scanner EULA\n\nThe bundled EULA file is not available in this build."
-    next_url = next_path if str(next_path or "").startswith("/") else "/"
+    next_url = _page_destination(next_path)
     return f"""<!doctype html><html lang="zh"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>许可协议 - {APP_NAME}</title>
@@ -296,6 +317,10 @@ class ViewerHandler(BaseHTTPRequestHandler):
     store: ConfigStore
     listen_label: str = ""
 
+    def log_request(self, code="-", size="-") -> None:
+        # The query may contain an SSO credential.
+        self.log_message('"%s %s %s" %s %s', self.command, getattr(self, "path", "").partition("?")[0], self.request_version, code, size)
+
     def log_message(self, fmt: str, *args: Any) -> None:
         print(f"[{_utc_text()}] {self.address_string()} {fmt % args}", flush=True)
 
@@ -322,6 +347,19 @@ class ViewerHandler(BaseHTTPRequestHandler):
         if self._subject():
             return True
         self._send_json({"ok": False, "error": "login required", "auth_expired": True}, 401)
+        return False
+
+    def _redirect(self, location: str) -> None:
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _require_page_session(self, path: str) -> bool:
+        if self._subject():
+            return True
+        self._redirect("/login?" + urllib.parse.urlencode({"next": _page_destination(path)}))
         return False
 
     def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
@@ -364,7 +402,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
             return
         full = (ASSETS_DIR / Path(*parts)).resolve()
         base = ASSETS_DIR.resolve()
-        if not str(full).startswith(str(base)) or not full.is_file():
+        if not full.is_relative_to(base) or not full.is_file():
             self.send_response(404)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -419,8 +457,13 @@ class ViewerHandler(BaseHTTPRequestHandler):
             )
             self._send_ws_frame(_json_bytes(viewer_loading_snapshot(self.store)))
             last = 0.0
+            last_auth_check = time.monotonic()
             while True:
-                now = time.time()
+                now = time.monotonic()
+                if now - last_auth_check >= 5.0:
+                    if not self._subject():
+                        return
+                    last_auth_check = now
                 if now - last >= 1.5:
                     snap = viewer_state_snapshot(self.store)
                     self._send_ws_frame(_json_bytes(snap))
@@ -454,15 +497,26 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-            self._send_html(build_station_viewer_page())
+            if self._require_page_session(path):
+                self._send_html(build_station_viewer_page())
+            return
+        if path in ("/login", "/login.html"):
+            destination = _page_destination((query.get("next") or ["/"])[0])
+            if self._subject():
+                self._redirect(destination)
+            else:
+                cfg = self.store.auth_config()
+                self._send_html(build_viewer_login_page(
+                    bool(cfg["password_hash"]), bool(cfg["sso_enabled"] and cfg["sso_check_hash"]), destination,
+                ))
             return
         if path == "/settings":
-            if not self._require_auth():
+            if not self._require_page_session(path):
                 return
             self._send_html(build_settings_page())
             return
         if path == "/nodes":
-            if not self._require_auth():
+            if not self._require_page_session(path):
                 return
             self._send_html(build_nodes_page())
             return
@@ -506,11 +560,21 @@ class ViewerHandler(BaseHTTPRequestHandler):
             snap = viewer_state_snapshot(self.store)
             self._send_json({"ok": True, "count": len(snap.get("drones") or []), "items": snap.get("drones") or []})
             return
-        if path.startswith("/api/v1/drones/"):
+        if path == "/api/drones/get" or path.startswith("/api/v1/drones/"):
             if not self._require_auth():
                 return
-            sn = urllib.parse.unquote(path[len("/api/v1/drones/"):]).strip()
-            payload = aggregate_aircraft_detail(self.store, sn, force=False)
+            if path == "/api/drones/get":
+                sn = (query.get("sn") or [""])[0].strip()
+                include_tracks = (query.get("include_tracks") or ["0"])[0].lower() in ("1", "true", "on", "yes")
+            else:
+                sn = urllib.parse.unquote(path[len("/api/v1/drones/"):]).strip()
+                include_tracks = True
+            if not sn:
+                self._send_json({"ok": False, "error": "sn required"}, 400)
+                return
+            payload = aggregate_aircraft_detail(self.store, sn, include_tracks=include_tracks)
+            if include_tracks:
+                payload = _track_response(payload, query)
             self._send_json(payload, 200 if payload.get("ok") else 404)
             return
         if path == "/api/v1/aps":
@@ -587,7 +651,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
         if path == "/api/aggregate":
             if not self._require_auth():
                 return
-            self._send_json(aggregate_nodes(self.store))
+            self._send_json(aggregate_nodes(self.store, include_hw=True))
             return
         if path == "/api/history/aggregate":
             if not self._require_auth():
@@ -595,15 +659,20 @@ class ViewerHandler(BaseHTTPRequestHandler):
             force = str((query.get("force") or ["0"])[0] or "0").lower() in ("1", "true", "yes", "on")
             self._send_json(aggregate_history(self.store, force=force))
             return
-        if path == "/api/tracks/get":
+        if path == "/api/tracks/get" or path.startswith("/api/v1/tracks/"):
             if not self._require_auth():
                 return
             try:
                 node_id = int((query.get("node_id") or ["0"])[0] or "0")
                 sn = str((query.get("sn") or [""])[0] or "").strip()
+                if path.startswith("/api/v1/tracks/"):
+                    sn = urllib.parse.unquote(path[len("/api/v1/tracks/"):]).strip()
+                if not sn:
+                    self._send_json({"ok": False, "error": "sn required", "track": []}, 400)
+                    return
                 if not node_id:
                     payload = aggregate_track_for_sn(self.store, sn, force=False)
-                    self._send_json(payload, 200 if payload.get("ok") else 404)
+                    self._send_json(_track_response(payload, query), 200 if payload.get("ok") else 502)
                     return
                 nodes = self.store.list_nodes(reveal_token=True)
                 if node_id:
@@ -611,7 +680,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 for node in nodes:
                     payload = fetch_node_track(node, sn)
                     if payload.get("ok"):
-                        self._send_json(payload)
+                        self._send_json(_track_response(payload, query))
                         return
                 self._send_json({"ok": False, "error": "track not found", "track": []}, 404)
             except Exception as exc:
@@ -630,7 +699,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
         if path == "/api/login":
             cfg = self.store.auth_config()
             if not cfg["enabled"]:
-                self._set_session_response("local")
+                self._send_json({"ok": True, "subject": "local"})
                 return
             username = str(body.get("username") or "")
             password = str(body.get("password") or "")
@@ -671,19 +740,14 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "viewer config is managed through /settings and /nodes"}, 400)
                 return
             if path == "/api/settings/save":
-                auth = self.store.save_auth_config(body.get("auth") if isinstance(body.get("auth"), dict) else {})
-                map_cfg = self.store.save_map_config(body.get("map") if isinstance(body.get("map"), dict) else {})
-                aggregate_cfg = self.store.save_aggregate_config(body.get("aggregate") if isinstance(body.get("aggregate"), dict) else {})
-                notify_cfg = self.store.save_notify_config(body.get("notify") if isinstance(body.get("notify"), dict) else {})
-                if isinstance(body.get("aggregate"), dict):
-                    self.store.clear_cache_payload("history.aggregate")
+                self.store.save_settings(body)
                 self._send_json(
                     {
                         "ok": True,
-                        "auth": auth,
-                        "map": map_cfg,
-                        "aggregate": aggregate_cfg,
-                        "notify": notify_cfg,
+                        "auth": self.store.public_auth_config(),
+                        "map": self.store.map_config(),
+                        "aggregate": self.store.aggregate_config(),
+                        "notify": self.store.notify_config(),
                         "host": _viewer_host_status(self.store, self.listen_label),
                         "eula": self.store.eula_status(),
                     }
@@ -711,8 +775,6 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     self._send_json({"ok": False, "error": probe.get("error") or "node API communication failed", "node": probe}, 400)
                     return
                 item = self.store.upsert_node(body)
-                self.store.clear_cache_payload("history.aggregate")
-                self.store.clear_cache_payload(None)
                 self._send_json({"ok": True, "item": item})
                 return
             if path == "/api/nodes/test":
@@ -721,8 +783,6 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/nodes/delete":
                 deleted = self.store.delete_node(int(body.get("id") or 0))
-                if deleted:
-                    self.store.clear_cache_payload(None)
                 self._send_json({"ok": True, "deleted": deleted})
                 return
             if path == "/api/nodes/sso":
@@ -739,10 +799,13 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 if not isinstance(ids, list):
                     ids = [body.get("node_id") or body.get("id")]
                 wanted = {int(x) for x in ids if str(x or "").strip()}
+                if not wanted:
+                    self._send_json({"ok": False, "error": "no nodes selected", "results": []}, 400)
+                    return
                 operation = str(body.get("operation") or "")
                 results = []
                 for node in self.store.list_nodes(reveal_token=True):
-                    if wanted and int(node.get("id") or 0) not in wanted:
+                    if int(node.get("id") or 0) not in wanted:
                         continue
                     payload = run_node_operation(node, operation)
                     results.append(

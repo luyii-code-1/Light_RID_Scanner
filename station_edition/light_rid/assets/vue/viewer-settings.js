@@ -7121,7 +7121,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const response = await fetch(path, { cache: "no-store", headers: apiHeaders() });
     const data = await response.json().catch(() => ({}));
     if (response.status === 401) {
-      location.href = "/";
+      location.replace("/login?next=/settings");
       throw new Error("login required");
     }
     if (!response.ok || data.ok === false) {
@@ -7138,7 +7138,7 @@ Expected function or array of functions, received type ${typeof value}.`
     });
     const data = await response.json().catch(() => ({}));
     if (response.status === 401) {
-      location.href = "/";
+      location.replace("/login?next=/settings");
       throw new Error("login required");
     }
     if (!response.ok || data.ok === false) {
@@ -7166,10 +7166,12 @@ Expected function or array of functions, received type ${typeof value}.`
     return value == null || value === "" ? fallback : String(value);
   }
   function fmtPct(value) {
+    if (value == null || value === "") return "—";
     const out = Number(value);
     return Number.isFinite(out) ? `${out.toFixed(1)}%` : "—";
   }
   function fmtSec(value) {
+    if (value == null || value === "") return "—";
     const out = Number(value);
     if (!Number.isFinite(out) || out < 0) {
       return "—";
@@ -7249,111 +7251,92 @@ Expected function or array of functions, received type ${typeof value}.`
       aggregate: "-"
     }
   });
-  function buildPayload(options = {}) {
-    const checkboxOnly = !!options.checkboxOnly;
-    const initial = state.initial || defaultDraft;
+  function buildPayload() {
+    const { auth, map: map2, aggregate, notify } = state.draft;
     return {
       auth: {
-        enabled: !!state.draft.auth.enabled,
-        username: checkboxOnly ? initial.auth.username : state.draft.auth.username,
-        password: checkboxOnly ? "" : state.draft.auth.password,
-        sso_enabled: !!state.draft.auth.sso_enabled,
-        sso_check: checkboxOnly ? "" : state.draft.auth.sso_check
+        username: auth.username,
+        password: auth.password,
+        enabled: auth.enabled,
+        sso_enabled: auth.sso_enabled,
+        sso_check: auth.sso_check
       },
-      map: {
-        base_name: checkboxOnly ? initial.map.base_name : state.draft.map.base_name,
-        base_lat: checkboxOnly ? initial.map.base_lat : state.draft.map.base_lat,
-        base_lon: checkboxOnly ? initial.map.base_lon : state.draft.map.base_lon,
-        base_zoom: checkboxOnly ? initial.map.base_zoom : state.draft.map.base_zoom,
-        map_auto_center_idle_sec: checkboxOnly ? initial.map.map_auto_center_idle_sec : state.draft.map.map_auto_center_idle_sec,
-        heading_ref_deg: checkboxOnly ? initial.map.heading_ref_deg : state.draft.map.heading_ref_deg
-      },
-      aggregate: {
-        cache_ttl_hours: checkboxOnly ? initial.aggregate.cache_ttl_hours : state.draft.aggregate.cache_ttl_hours
-      },
+      map: { ...map2 },
+      aggregate: { ...aggregate },
       notify: {
-        enabled: !!state.draft.notify.enabled,
-        node_status_enabled: !!state.draft.notify.node_status_enabled,
-        wecom_key: checkboxOnly ? "" : state.draft.notify.wecom_key
+        enabled: notify.enabled,
+        node_status_enabled: notify.node_status_enabled,
+        wecom_key: notify.wecom_key
       }
     };
   }
-  function applySettingsData(data, options = {}) {
+  function applySettingsData(data, submitted) {
     const auth = data.auth || {};
     const map2 = data.map || {};
-    const aggregate = data.aggregate || {};
     const notify = data.notify || {};
-    state.draft.auth.enabled = !!auth.enabled;
-    state.draft.auth.username = auth.username || "admin";
-    state.draft.auth.password = "";
-    state.draft.auth.sso_enabled = !!auth.sso_enabled;
-    state.draft.auth.sso_check = "";
-    state.draft.auth.password_configured = !!auth.password_configured;
-    state.draft.auth.sso_configured = !!auth.sso_configured;
-    state.draft.map.base_name = map2.base_name || "Node Center";
-    state.draft.map.base_lat = numText(map2.base_lat);
-    state.draft.map.base_lon = numText(map2.base_lon);
-    state.draft.map.base_zoom = numText(map2.base_zoom || 5, "5");
-    state.draft.map.map_auto_center_idle_sec = numText(map2.map_auto_center_idle_sec || 20, "20");
-    state.draft.map.heading_ref_deg = numText(map2.heading_ref_deg || 0, "0");
-    state.draft.aggregate.cache_ttl_hours = numText(aggregate.cache_ttl_hours || 24, "24");
-    state.draft.notify.enabled = !!notify.enabled;
-    state.draft.notify.node_status_enabled = notify.node_status_enabled !== false;
-    state.draft.notify.wecom_key = "";
-    state.draft.notify.wecom_configured = !!notify.wecom_configured;
-    state.draft.host = data.host || {};
-    state.draft.eula = data.eula || {};
-    if (data.aggregate) {
-      state.aggregateMeta = data.aggregate;
+    const saved = {
+      auth: {
+        enabled: !!auth.enabled,
+        username: auth.username || "admin",
+        password: "",
+        sso_enabled: !!auth.sso_enabled,
+        sso_check: "",
+        password_configured: !!auth.password_configured,
+        sso_configured: !!auth.sso_configured
+      },
+      map: {
+        base_name: map2.base_name || "Node Center",
+        base_lat: numText(map2.base_lat),
+        base_lon: numText(map2.base_lon),
+        base_zoom: numText(map2.base_zoom ?? 5),
+        map_auto_center_idle_sec: numText(map2.map_auto_center_idle_sec ?? 20),
+        heading_ref_deg: numText(map2.heading_ref_deg ?? 0)
+      },
+      aggregate: { cache_ttl_hours: numText(data.aggregate?.cache_ttl_hours ?? 24) },
+      notify: {
+        enabled: !!notify.enabled,
+        node_status_enabled: notify.node_status_enabled !== false,
+        wecom_key: "",
+        wecom_configured: !!notify.wecom_configured
+      },
+      host: data.host || {},
+      eula: data.eula || {}
+    };
+    const draft = deepClone(saved);
+    if (submitted) {
+      for (const section of ["auth", "map", "aggregate", "notify"]) {
+        const previous = { ...state.initial[section], ...submitted[section] };
+        for (const field of Object.keys(previous)) {
+          const current = state.draft[section][field];
+          if (current !== previous[field]) draft[section][field] = current;
+        }
+      }
     }
-    if (!options.checkboxOnly) {
-      state.initial = deepClone({
-        auth: {
-          enabled: state.draft.auth.enabled,
-          username: state.draft.auth.username,
-          password: "",
-          sso_enabled: state.draft.auth.sso_enabled,
-          sso_check: "",
-          password_configured: state.draft.auth.password_configured,
-          sso_configured: state.draft.auth.sso_configured
-        },
-        map: {
-          base_name: state.draft.map.base_name,
-          base_lat: state.draft.map.base_lat,
-          base_lon: state.draft.map.base_lon,
-          base_zoom: state.draft.map.base_zoom,
-          map_auto_center_idle_sec: state.draft.map.map_auto_center_idle_sec,
-          heading_ref_deg: state.draft.map.heading_ref_deg
-        },
-        aggregate: {
-          cache_ttl_hours: state.draft.aggregate.cache_ttl_hours
-        },
-        notify: {
-          enabled: state.draft.notify.enabled,
-          node_status_enabled: state.draft.notify.node_status_enabled,
-          wecom_key: "",
-          wecom_configured: state.draft.notify.wecom_configured
-        },
-        host: state.draft.host,
-        eula: state.draft.eula
-      });
-    }
-    state.statuses.notify = `企业微信 ${state.draft.notify.wecom_configured ? "已配置" : "未配置"}`;
-    state.statuses.eula = `${state.draft.eula.accepted ? "已同意许可协议。" : "还没有同意许可协议。"}
-状态文件 ${String(state.draft.eula.set_path || "viewer/cfg.db")}`;
-    state.statuses.settings = `密码：${state.draft.auth.password_configured ? "已配置" : "未配置"}
-SSO：${state.draft.auth.sso_configured ? "已配置" : "未配置"}`;
+    state.draft = draft;
+    state.initial = saved;
+    if (data.aggregate) state.aggregateMeta = data.aggregate;
+    state.statuses.notify = `企业微信 ${saved.notify.wecom_configured ? "已配置" : "未配置"}`;
+    state.statuses.eula = `${saved.eula.accepted ? "已同意许可协议。" : "还没有同意许可协议。"}
+状态文件 ${String(saved.eula.set_path || "viewer/cfg.db")}`;
+    state.statuses.settings = `密码：${auth.password_configured ? "已配置" : "未配置"}
+SSO：${auth.sso_configured ? "已配置" : "未配置"}`;
   }
   async function loadSettings() {
     const data = await getJson("/api/settings");
     applySettingsData(data);
   }
-  async function saveSettings(options = {}) {
-    const data = await postJson("/api/settings/save", buildPayload(options));
-    applySettingsData(data, options);
-    state.statuses.settings = `${options.checkboxOnly ? "勾选项已保存。" : "设置已保存。"}
-密码：${data.auth.password_configured ? "已配置" : "未配置"}
-SSO：${data.auth.sso_configured ? "已配置" : "未配置"}`;
+  var settingsSave = Promise.resolve();
+  function saveSettings(patch) {
+    const payload = patch || buildPayload();
+    const request = settingsSave.then(async () => {
+      const data = await postJson("/api/settings/save", payload);
+      applySettingsData(data, payload);
+      const label = patch ? "勾选项已保存。" : "设置已保存。";
+      state.statuses.settings = label + "\n" + state.statuses.settings;
+    });
+    settingsSave = request.catch(() => {
+    });
+    return request;
   }
   async function loadAggregate(force) {
     state.statuses.aggregate = force ? "正在重新聚合..." : "正在读取聚合缓存...";
@@ -7400,38 +7383,7 @@ SSO：${data.auth.sso_configured ? "已配置" : "未配置"}`;
     }
     return text;
   });
-  var dirty = computed2(
-    () => !sameJson(state.initial, {
-      auth: {
-        enabled: state.draft.auth.enabled,
-        username: state.draft.auth.username,
-        password: "",
-        sso_enabled: state.draft.auth.sso_enabled,
-        sso_check: "",
-        password_configured: state.draft.auth.password_configured,
-        sso_configured: state.draft.auth.sso_configured
-      },
-      map: {
-        base_name: state.draft.map.base_name,
-        base_lat: state.draft.map.base_lat,
-        base_lon: state.draft.map.base_lon,
-        base_zoom: state.draft.map.base_zoom,
-        map_auto_center_idle_sec: state.draft.map.map_auto_center_idle_sec,
-        heading_ref_deg: state.draft.map.heading_ref_deg
-      },
-      aggregate: {
-        cache_ttl_hours: state.draft.aggregate.cache_ttl_hours
-      },
-      notify: {
-        enabled: state.draft.notify.enabled,
-        node_status_enabled: state.draft.notify.node_status_enabled,
-        wecom_key: "",
-        wecom_configured: state.draft.notify.wecom_configured
-      },
-      host: state.draft.host,
-      eula: state.draft.eula
-    })
-  );
+  var dirty = computed2(() => !sameJson(state.initial, state.draft));
   function statCard(name, value, extra) {
     return h("div", { class: "stat-card" }, [
       h("div", { class: "stat-name" }, name),
@@ -7453,15 +7405,16 @@ SSO：${data.auth.sso_configured ? "已配置" : "未配置"}`;
       })
     ]);
   }
-  function checkboxField(id, label, checked, onChange) {
+  function checkboxField(id, label, section, field) {
     return h("label", { key: id }, [
       h("input", {
         type: "checkbox",
-        checked,
+        checked: state.draft[section][field],
         onChange: async (event) => {
-          onChange(event.target.checked);
+          const checked = event.target.checked;
+          state.draft[section][field] = checked;
           try {
-            await withLoading("Viewer 设置", "正在保存勾选项", () => saveSettings({ checkboxOnly: true }));
+            await withLoading("Viewer 设置", "正在保存勾选项", () => saveSettings({ [section]: { [field]: checked } }));
           } catch (error) {
             state.statuses.settings = error.message || String(error);
           }
@@ -7678,14 +7631,14 @@ SSO：${data.auth.sso_configured ? "已配置" : "未配置"}`;
                       textField("网页登录账号", this.state.draft.auth.username, (value) => this.state.draft.auth.username = value),
                       textField("网页登录密码", this.state.draft.auth.password, (value) => this.state.draft.auth.password = value, { type: "password", placeholder: "留空即不修改" })
                     ]),
-                    h("div", { class: "checks" }, [checkboxField("auth-enabled", "启用网页登录", this.state.draft.auth.enabled, (checked) => this.state.draft.auth.enabled = checked)])
+                    h("div", { class: "checks" }, [checkboxField("auth-enabled", "启用网页登录", "auth", "enabled")])
                   ]),
                   h("div", { class: "access-subcard full" }, [
                     h("div", { class: "access-subhead" }, [h("div", [h("div", { class: "access-subtitle" }, "SSO check 登录"), h("div", { class: "access-subcopy" }, "本机快捷登录入口，地址格式为 /?check=...。")])]),
                     h("div", { class: "grid" }, [
                       textField("SSO check 密钥", this.state.draft.auth.sso_check, (value) => this.state.draft.auth.sso_check = value, { type: "password", placeholder: "留空即不修改，至少 12 位", full: true })
                     ]),
-                    h("div", { class: "checks" }, [checkboxField("sso-enabled", "启用 SSO check 登录", this.state.draft.auth.sso_enabled, (checked) => this.state.draft.auth.sso_enabled = checked)]),
+                    h("div", { class: "checks" }, [checkboxField("sso-enabled", "启用 SSO check 登录", "auth", "sso_enabled")]),
                     h("div", { class: "micro" }, "至少保留一种登录方式，免得把自己锁在外面。")
                   ])
                 ]),
@@ -7697,8 +7650,8 @@ SSO：${data.auth.sso_configured ? "已配置" : "未配置"}`;
                   textField("企业微信机器人 Key 或完整 Webhook URL", this.state.draft.notify.wecom_key, (value) => this.state.draft.notify.wecom_key = value, { type: "password", placeholder: "留空即不修改", full: true })
                 ]),
                 h("div", { class: "checks" }, [
-                  checkboxField("notify-enabled", "启用企业微信通知", this.state.draft.notify.enabled, (checked) => this.state.draft.notify.enabled = checked),
-                  checkboxField("notify-node-status", "子站在线/离线变化通知", this.state.draft.notify.node_status_enabled, (checked) => this.state.draft.notify.node_status_enabled = checked)
+                  checkboxField("notify-enabled", "启用企业微信通知", "notify", "enabled"),
+                  checkboxField("notify-node-status", "子站在线/离线变化通知", "notify", "node_status_enabled")
                 ]),
                 h("div", { class: "row-actions", style: "margin-top:14px" }, [
                   h("button", { class: "btn ghost", type: "button", onClick: async () => withLoading("企业微信通知", "正在发送测试通知", this.testNotify) }, "测试通知")

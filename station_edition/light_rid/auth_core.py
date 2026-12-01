@@ -42,6 +42,8 @@ def _api_mark_token_used(token_id: str | None) -> bool:
         for item in tokens:
             row = dict(item or {})
             if str(row.get("id") or "") == raw_id:
+                if not _sso_link_state(row)["active"]:
+                    raise ValueError("API token is no longer active")
                 row["used_count"] = int(row.get("used_count") or 0) + 1
                 row["used_ts"] = now_wall
                 changed = True
@@ -54,7 +56,7 @@ def _api_mutate_tokens(mutator, *, tag: str = "api_token") -> tuple[bool, str, l
     if not APP_CONFIG_PATH:
         return False, "config path missing", _api_tokens_public()
     try:
-        with api_token_lock:
+        with auth_config_lock:
             cfg = load_app_config(APP_CONFIG_PATH)
             api = cfg.setdefault("api", {})
             if not isinstance(api, dict):
@@ -934,7 +936,7 @@ def _auth_mutate_passkeys(mutator, *, tag: str = "passkey") -> tuple[bool, str, 
     if not APP_CONFIG_PATH:
         return False, "config path missing", _auth_passkeys_public()
     try:
-        with auth_passkey_lock:
+        with auth_config_lock:
             cfg = load_app_config(APP_CONFIG_PATH)
             auth = cfg.setdefault("auth", {})
             if not isinstance(auth, dict):
@@ -1218,13 +1220,11 @@ def _passkey_finish_login(body: dict | None, headers, *, client_ip: str | None =
         _log("[WARN] passkey usage update failed: " + str(_msg))
     self_tok = _auth_issue_session()
     _op_log("passkey-login", "login ok", actor=str(passkey_row.get("name") or "-"), ip=str(client_ip or "-"), ok=True)
-    return {"ok": True, "next": str(src.get("next") or "/") or "/", "session": self_tok}, 200
+    return {"ok": True, "next": _local_page_destination(src.get("next")), "session": self_tok}, 200
 
 def _auth_sso_path(check: str, next_path: str = "/") -> str:
     from urllib.parse import quote
-    target = str(next_path or "/").strip() or "/"
-    if not target.startswith("/") or target.startswith("//"):
-        target = "/"
+    target = _local_page_destination(next_path)
     return (
         "/login?check=" + quote(str(check or "").strip(), safe="")
         + "&next=" + quote(target, safe="/")
@@ -1283,6 +1283,8 @@ def _auth_mark_sso_used(check: str | None) -> bool:
         for item in links:
             row = dict(item or {})
             if hmac.compare_digest(str(row.get("check") or ""), raw_check):
+                if not _sso_link_state(row)["active"]:
+                    raise ValueError("SSO link is no longer active")
                 row["used_count"] = int(row.get("used_count") or 0) + 1
                 row["used_ts"] = now_wall
                 changed = True
@@ -1303,9 +1305,7 @@ def _build_sso_link_payload(body: dict | None, *, require_reauth: bool = True, h
         if not reauth_ok:
             _op_log("login-link-create", "", actor=subject, ip=str(client_ip or "-"), ok=False)
             return {"ok": False, "error": "用户名或密码错误"}, 401
-    next_path = str(src.get("next") or "/").strip() or "/"
-    if not next_path.startswith("/") or next_path.startswith("//"):
-        next_path = "/"
+    next_path = _local_page_destination(src.get("next"))
     name = str(src.get("name") or "").strip()
     if not name:
         name = "SSO " + time.strftime("%Y-%m-%d %H:%M:%S")
@@ -1348,7 +1348,7 @@ def _auth_mutate_sso_links(mutator, *, tag: str = "sso") -> tuple[bool, str, lis
     if not APP_CONFIG_PATH:
         return False, "config path missing", _auth_sso_public_links()
     try:
-        with auth_sso_lock:
+        with auth_config_lock:
             cfg = load_app_config(APP_CONFIG_PATH)
             auth = cfg.setdefault("auth", {})
             if not isinstance(auth, dict):

@@ -8,18 +8,20 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from typing import Any
 
+from viewer.paths import APP_VERSION
 from viewer.storage import ConfigStore
 
 
 HTTP_TIMEOUT_SEC = 15.0
-MAX_JSON_BYTES = 512 * 1024
-APP_VERSION = "0.1.0"
+MAX_JSON_BYTES = 16 * 1024 * 1024
 LIVE_CACHE_SEC = 1.0
+OFFLINE_GRACE_SEC = 60.0
 _LIVE_CACHE_LOCK = threading.Lock()
 _LIVE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_LIVE_IN_FLIGHT: dict[str, Future] = {}
 
 
 def _clear_live_cache(store: ConfigStore | None = None) -> None:
@@ -61,14 +63,14 @@ def _request_json(
     }
     if page_request:
         headers["X-LightRID-Page"] = "1"
-    if token:
-        headers["X-API-Token"] = token
-        headers["Authorization"] = "Bearer " + token
     data = None
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+    if token:
+        req.add_unredirected_header("X-API-Token", token)
+        req.add_unredirected_header("Authorization", "Bearer " + token)
     try:
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC) as resp:
             raw = resp.read(MAX_JSON_BYTES + 1)
@@ -227,7 +229,7 @@ def _rows_from_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     rows = data.get("drones")
     if isinstance(rows, list):
         return [x for x in rows if isinstance(x, dict)]
-    rows = snapshot.get("items")
+    rows = data.get("items")
     if isinstance(rows, list):
         return [x for x in rows if isinstance(x, dict)]
     return []
@@ -248,7 +250,13 @@ def _rssi_score(value: Any) -> float:
 def _best_row(rows: list[dict[str, Any]]) -> dict[str, Any]:
     if not rows:
         return {}
-    return max(rows, key=lambda row: (_rssi_score(row.get("rssi")), float(row.get("track_count") or 0), -float(row.get("age") or 0)))
+    return max(rows, key=lambda row: (
+        not (row.get("archived") or row.get("lost")),
+        _rssi_score(row.get("rssi")),
+        _safe_float(row.get("track_count")) or 0,
+        -(_safe_float(row.get("age")) or 0),
+        -(_safe_float(row.get("_node_id")) or 0),
+    ))
 
 
 def _merge_track_points(tracks: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -271,7 +279,7 @@ def _merge_track_points(tracks: list[list[dict[str, Any]]]) -> list[dict[str, An
     )
 
 
-def _merge_rows_by_sn(rows: list[dict[str, Any]], *, aggregate_history: bool = False) -> list[dict[str, Any]]:
+def _merge_rows_by_sn(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     passthrough: list[dict[str, Any]] = []
     for row in rows:
@@ -283,11 +291,11 @@ def _merge_rows_by_sn(rows: list[dict[str, Any]], *, aggregate_history: bool = F
             continue
         grouped.setdefault(sn, []).append(row)
     out: list[dict[str, Any]] = list(passthrough)
-    for sn, items in grouped.items():
+    for sn, items in sorted(grouped.items()):
+        items.sort(key=lambda row: _safe_float(row.get("_node_id")) or 0)
         best = dict(_best_row(items))
         names: list[str] = []
         versions = []
-        tracks = []
         for row in items:
             name = str(row.get("_node_name") or row.get("_station_name") or "").strip()
             if name and name not in names:
@@ -303,22 +311,16 @@ def _merge_rows_by_sn(rows: list[dict[str, Any]], *, aggregate_history: bool = F
                     "track_count": row.get("track_count"),
                 }
             )
-            if isinstance(row.get("track"), list):
-                tracks.append(row["track"])
         best["sn"] = sn
         best["_node_names"] = names
         best["_node_observations"] = versions
         best["discovered_base_names"] = names
         best["discovered_base_text"] = "、".join(names) if names else ""
         best["viewer_aggregate_count"] = len(items)
-        best["lost"] = all(bool(x.get("lost")) for x in items)
+        best["lost"] = all(bool(x.get("lost") or x.get("archived")) for x in items)
         best["archived"] = all(bool(x.get("archived")) for x in items)
         if len(items) > 1:
             best["viewer_aggregate_mode"] = True
-        if aggregate_history and tracks:
-            merged_track = _merge_track_points(tracks)
-            best["track"] = merged_track
-            best["track_count"] = len(merged_track)
         out.append(best)
     return out
 
@@ -333,29 +335,39 @@ def fetch_node_live(node: dict[str, Any], *, include_hw: bool = False) -> dict[s
     health_code: int | None = None
     if snapshot is not None and not _payload_ok(snapshot) and not snap_err:
         snap_err = _payload_error(snapshot, "invalid API response")
-    if snapshot is None:
+    can_try_fallback = snap_code is not None and snap_code not in (401, 403)
+    if snapshot is None and can_try_fallback:
         health, health_err, health_code = _fetch_json(base_url, token, "/api/health")
-    hw_payload: dict[str, Any] | None = None
-    if include_hw:
-        hw_payload, _hw_err, _hw_code = _request_json(base_url, token, "/api/hw/op", method="POST", body={"op": "status"})
     drones = _rows_from_snapshot(snapshot or {})
-    if not drones:
+    data = (snapshot or {}).get("data", snapshot) or {}
+    has_rows = isinstance(data, dict) and any(isinstance(data.get(k), list) for k in ("drones", "items"))
+    fallback_ok = False
+    if can_try_fallback and (not _payload_ok(snapshot) or not has_rows):
         drones_payload, drones_err, drones_code = _fetch_json(base_url, token, "/api/v1/drones")
-        if drones_payload and isinstance(drones_payload.get("items"), list):
+        if _payload_ok(drones_payload) and isinstance(drones_payload.get("items"), list):
+            fallback_ok = True
+            snap_code = drones_code
             drones = [x for x in drones_payload["items"] if isinstance(x, dict)]
         elif not snap_err:
             snap_err = drones_err
             snap_code = drones_code
     station = _station_position_from_snapshot(snapshot or {})
-    ok = snapshot is not None and _payload_ok(snapshot)
+    ok = (_payload_ok(snapshot) and has_rows) or fallback_ok
     snapshot_error = snap_err or _payload_error(snapshot, "")
     service = (health or {}).get("service") if isinstance((health or {}).get("service"), dict) else {}
-    hw_data = (hw_payload or {}).get("data") if isinstance((hw_payload or {}).get("data"), dict) else {}
-    host = hw_data.get("host") if isinstance(hw_data.get("host"), dict) else {}
-    if isinstance(hw_data.get("sniff_state"), dict) and not service.get("sniff_state"):
-        service["sniff_state"] = hw_data["sniff_state"].get("state")
-        service["sniff_msg"] = hw_data["sniff_state"].get("msg")
-        service["sniff_iface"] = hw_data["sniff_state"].get("iface")
+    host = {}
+    if include_hw and ok:
+        metrics = fetch_node_metrics(node, "12h")
+        rows = metrics.get("items") or []
+        if rows:
+            latest = max(rows, key=lambda row: _safe_float(row.get("ts")) or 0)
+            host = {"cpu_percent": latest.get("cpu"), "mem_percent": latest.get("mem"),
+                    "temperature_c": latest.get("temp"), "load1": latest.get("load1")}
+    snapshot_meta = data.get("meta") if isinstance(data, dict) else None
+    if isinstance(snapshot_meta, dict):
+        for key in ("sniff_state", "sniff_msg", "sniff_iface"):
+            if key in snapshot_meta:
+                service[key] = snapshot_meta[key]
     enriched = []
     node_name = _node_label(node, station)
     for item in drones:
@@ -389,75 +401,59 @@ def fetch_node_track(node: dict[str, Any], sn: str) -> dict[str, Any]:
     if not encoded_sn:
         raise ValueError("sn required")
     payload, err, code = _fetch_json(str(node.get("base_url") or ""), str(node.get("token") or ""), f"/api/v1/tracks/{encoded_sn}")
-    if payload is None:
-        return {"ok": False, "error": err or "request failed", "status_code": code, "track": []}
-    track = payload.get("track")
-    if track is None:
-        track = payload.get("items")
-    if not isinstance(track, list):
-        track = []
-    clean = []
-    for point in track:
-        if not isinstance(point, dict):
-            continue
-        row = dict(point)
-        row["_node_id"] = node.get("id")
-        row["_node_name"] = node.get("name")
-        row["_node_url"] = node.get("base_url")
-        clean.append(row)
-    return {"ok": True, "status_code": code, "track": clean, "count": len(clean)}
+    if not _payload_ok(payload):
+        return {"ok": False, "error": err or _payload_error(payload), "status_code": code, "track": []}
+    tracks = payload.get("tracks") if isinstance(payload.get("tracks"), dict) else {}
+    aircraft = tracks.get("aircraft", payload.get("track", payload.get("items")))
+    if not isinstance(aircraft, list):
+        return {"ok": False, "error": "invalid track response", "status_code": code, "track": []}
+    groups = {}
+    for kind, points in (("aircraft", aircraft), ("operator", tracks.get("operator", []))):
+        groups[kind] = [
+            dict(point, _node_id=node.get("id"), _node_name=node.get("name"), _node_url=node.get("base_url"))
+            for point in (points if isinstance(points, list) else []) if isinstance(point, dict)
+        ]
+    return {"ok": True, "status_code": code, "track": groups["aircraft"], "tracks": groups, "count": len(groups["aircraft"])}
 
 
 def aggregate_track_for_sn(store: ConfigStore, sn: str, *, force: bool = False) -> dict[str, Any]:
     sn = str(sn or "").strip()
     if not sn:
         return {"ok": False, "error": "sn required", "track": []}
-    cache_key = "track." + sn
-    ttl_hours = store.aggregate_config().get("cache_ttl_hours", 24)
-    if not force:
-        cached = store.get_cache_payload(cache_key)
-        if cached:
-            cached["cached"] = True
-            return cached
-    nodes = [node for node in store.list_nodes(reveal_token=True) if bool(node.get("enabled"))]
-    tracks: list[list[dict[str, Any]]] = []
+    nodes = [node for node in store.list_nodes(reveal_token=True) if node.get("enabled")]
+    tracks = {"aircraft": [], "operator": []}
     results = []
-    with ThreadPoolExecutor(max_workers=max(1, min(12, len(nodes) or 1))) as pool:
-        futures = {pool.submit(fetch_node_track, node, sn): node for node in nodes}
-        for future in as_completed(futures):
-            node = futures[future]
+    with ThreadPoolExecutor(max_workers=max(1, min(12, len(nodes)))) as pool:
+        # Resolve in node order so equal-strength observations have a stable tie-break.
+        futures = [(node, pool.submit(fetch_node_track, node, sn)) for node in nodes]
+        for node, future in futures:
             try:
                 payload = future.result()
             except Exception as exc:
-                payload = {"ok": False, "error": str(exc), "track": []}
-            track = payload.get("track") if isinstance(payload.get("track"), list) else []
-            if payload.get("ok") and track:
-                tracks.append(track)
-            results.append(
-                {
-                    "node_id": node.get("id"),
-                    "node_name": node.get("name"),
-                    "ok": bool(payload.get("ok")),
-                    "count": len(track),
-                    "error": payload.get("error"),
-                }
-            )
-    merged = _merge_track_points(tracks)
-    payload = {
-        "ok": bool(merged) or bool(results),
+                payload = {"ok": False, "error": str(exc)}
+            if payload.get("ok"):
+                for kind in tracks:
+                    tracks[kind].append(payload["tracks"][kind])
+            results.append({
+                "node_id": node["id"], "node_name": node["name"], "ok": bool(payload.get("ok")),
+                "count": payload.get("count", 0), "error": payload.get("error"),
+            })
+    merged = {kind: _merge_track_points(observations) for kind, observations in tracks.items()}
+    ok = any(row["ok"] for row in results)
+    return {
+        "ok": ok,
+        "error": None if ok else "没有可读取轨迹的节点",
         "sn": sn,
         "cached": False,
-        "count": len(merged),
-        "count_total": len(merged),
-        "track": merged,
+        "count": len(merged["aircraft"]),
+        "count_total": len(merged["aircraft"]),
+        "track": merged["aircraft"],
+        "tracks": merged,
         "nodes": results,
     }
-    if merged:
-        store.set_cache_payload(cache_key, payload, ttl_hours)
-    return payload
 
 
-def aggregate_aircraft_detail(store: ConfigStore, sn: str, *, force: bool = False) -> dict[str, Any]:
+def aggregate_aircraft_detail(store: ConfigStore, sn: str, *, force: bool = False, include_tracks: bool = True) -> dict[str, Any]:
     target_sn = str(sn or "").strip()
     if not target_sn:
         return {"ok": False, "error": "sn required", "item": None, "track": []}
@@ -469,7 +465,11 @@ def aggregate_aircraft_detail(store: ConfigStore, sn: str, *, force: bool = Fals
             break
     if not item:
         return {"ok": False, "error": "sn not found", "sn": target_sn, "item": None, "track": []}
+    if not include_tracks:
+        return {"ok": True, "sn": target_sn, "sn_now": target_sn, "item": item, "track_count": item.get("track_count", 0)}
     track_payload = aggregate_track_for_sn(store, target_sn, force=force)
+    if not track_payload.get("ok"):
+        return dict(track_payload, item=item)
     track = track_payload.get("track") if isinstance(track_payload.get("track"), list) else []
     return {
         "ok": True,
@@ -478,6 +478,7 @@ def aggregate_aircraft_detail(store: ConfigStore, sn: str, *, force: bool = Fals
         "item": item,
         "track_count": len(track),
         "track": track,
+        "tracks": track_payload["tracks"],
         "nodes": track_payload.get("nodes") or [],
         "cached": bool(aggregate.get("cached") or track_payload.get("cached")),
     }
@@ -599,21 +600,54 @@ def reparse_node_aircraft(store: ConfigStore, sn: str, mode: str = "auto") -> di
     }
 
 
-def _live_cache_key(store: ConfigStore, include_hw: bool) -> str:
-    nodes = store.list_nodes(reveal_token=False)
-    sig = "|".join(f"{n.get('id')}:{n.get('base_url')}:{int(bool(n.get('enabled')))}" for n in nodes)
-    return f"{store.path}|{include_hw}|{sig}"
-
-
 def aggregate_nodes(store: ConfigStore, *, include_hw: bool = False, force: bool = False) -> dict[str, Any]:
-    cache_key = _live_cache_key(store, include_hw)
-    now = time.time()
-    if not force:
-        with _LIVE_CACHE_LOCK:
-            cached = _LIVE_CACHE.get(cache_key)
-            if cached and now - cached[0] <= LIVE_CACHE_SEC:
-                return dict(cached[1])
     nodes = store.list_nodes(reveal_token=True)
+    signature = tuple((node["id"], node["updated_at"]) for node in nodes)
+    cache_key = f"{store.path}|{include_hw}|{signature}"
+    now = time.monotonic()
+    with _LIVE_CACHE_LOCK:
+        for key, (saved_at, _) in list(_LIVE_CACHE.items()):
+            if now - saved_at > OFFLINE_GRACE_SEC:
+                del _LIVE_CACHE[key]
+        previous = _LIVE_CACHE.get(cache_key)
+        if not force and previous and now - previous[0] <= LIVE_CACHE_SEC:
+            return dict(previous[1])
+        pending = _LIVE_IN_FLIGHT.get(cache_key)
+        if pending is None:
+            refresh = Future()
+            _LIVE_IN_FLIGHT[cache_key] = refresh
+    if pending is not None:
+        return dict(pending.result())
+    try:
+        payload = _collect_nodes(nodes, include_hw, previous[1] if previous else {})
+        with _LIVE_CACHE_LOCK:
+            _LIVE_CACHE[cache_key] = (time.monotonic(), payload)
+        refresh.set_result(payload)
+        return dict(payload)
+    except BaseException as exc:
+        refresh.set_exception(exc)
+        raise
+    finally:
+        with _LIVE_CACHE_LOCK:
+            _LIVE_IN_FLIGHT.pop(cache_key, None)
+
+
+def _retain_offline_observations(live: dict[str, Any], previous: dict[str, Any]) -> None:
+    node_id = live["id"]
+    last = next((node for node in previous.get("nodes", []) if node["id"] == node_id), {})
+    last_success = last.get("fetched_at") if last.get("ok") else last.get("last_success_at")
+    if last_success is None or not 0 <= live["fetched_at"] - last_success <= OFFLINE_GRACE_SEC:
+        return
+    elapsed = max(0, live["fetched_at"] - last["fetched_at"])
+    rows = []
+    for row in previous.get("raw_drones", []):
+        if row.get("_node_id") == node_id:
+            age = round((_safe_float(row.get("age")) or 0) + elapsed)
+            rows.append(dict(row, age=age, age_text=f"{age}s", lost=True, viewer_stale=True))
+    live.update(drones=rows, count=len(rows), online_count=0, last_success_at=last_success, station=last["station"])
+
+
+def _collect_nodes(nodes: list[dict[str, Any]], include_hw: bool, previous: dict[str, Any]) -> dict[str, Any]:
     live_nodes = []
     drones = []
     enabled_nodes = []
@@ -658,6 +692,8 @@ def aggregate_nodes(store: ConfigStore, *, include_hw: bool = False, force: bool
                         "online_count": 0,
                         "fetched_at": time.time(),
                     }
+                if not live.get("ok") and (live.get("status_code") is None or live["status_code"] >= 500):
+                    _retain_offline_observations(live, previous)
                 live_nodes.append({k: v for k, v in live.items() if k != "drones"})
                 drones.extend(live.get("drones") or [])
     merged = _merge_rows_by_sn(drones)
@@ -674,12 +710,11 @@ def aggregate_nodes(store: ConfigStore, *, include_hw: bool = False, force: bool
         "raw_drone_count": len(drones),
         "online_drone_count": len([x for x in merged if not bool(x.get("lost")) and not bool(x.get("archived"))]),
     }
-    with _LIVE_CACHE_LOCK:
-        _LIVE_CACHE[cache_key] = (time.time(), dict(payload))
     return payload
 
 
 def aggregate_history(store: ConfigStore, *, force: bool = False) -> dict[str, Any]:
+    generation = store.get_setting("cache.generation", "0")
     ttl_hours = store.aggregate_config().get("cache_ttl_hours", 24)
     if not force:
         cached = store.get_cache_payload("history.aggregate")
@@ -687,35 +722,41 @@ def aggregate_history(store: ConfigStore, *, force: bool = False) -> dict[str, A
             cached["cached"] = True
             return cached
     live = aggregate_nodes(store, force=True)
-    raw_rows = [x for x in live.get("raw_drones") or [] if isinstance(x, dict)]
-    sn_list = sorted({str(x.get("sn") or "").strip() for x in raw_rows if str(x.get("sn") or "").strip()})
+    raw_rows = [x for x in live.get("raw_drones") or [] if isinstance(x, dict) and not x.get("viewer_stale")]
     nodes = store.list_nodes(reveal_token=True)
-    node_by_id = {int(n.get("id") or 0): n for n in nodes}
-    tracks_by_sn: dict[str, list[list[dict[str, Any]]]] = {sn: [] for sn in sn_list}
-    tasks = []
-    with ThreadPoolExecutor(max_workers=max(1, min(12, len(nodes) * 2 or 1))) as pool:
-        for row in raw_rows:
+    node_by_id = {node["id"]: node for node in nodes if node["enabled"]}
+    errors = [str(node.get("error") or "snapshot failed") for node in live["nodes"] if node["enabled"] and not node["ok"]]
+    grouped = {}
+    with ThreadPoolExecutor(max_workers=max(1, min(12, len(nodes) * 2))) as pool:
+        tasks = {}
+        for row in sorted(raw_rows, key=lambda r: _safe_float(r.get("_node_id")) or 0):
             sn = str(row.get("sn") or "").strip()
-            node = node_by_id.get(int(row.get("_node_id") or 0))
-            if not sn or not node:
+            node = node_by_id.get(row.get("_node_id"))
+            if not sn or not node or (sn, node["id"]) in tasks:
                 continue
-            tasks.append((sn, pool.submit(fetch_node_track, node, sn)))
-        for sn, future in tasks:
+            tasks[(sn, node["id"])] = pool.submit(fetch_node_track, node, sn)
+        for (sn, node_id), future in tasks.items():
             try:
-                payload = future.result()
-            except Exception:
-                payload = {"ok": False, "track": []}
-            if payload.get("ok") and isinstance(payload.get("track"), list):
-                tracks_by_sn.setdefault(sn, []).append(payload["track"])
-    expanded = []
-    for row in raw_rows:
-        item = dict(row)
-        item["track"] = _merge_track_points(tracks_by_sn.get(str(row.get("sn") or "").strip(), []))
-        item["track_count"] = len(item["track"])
-        expanded.append(item)
-    aggregated = _merge_rows_by_sn(expanded, aggregate_history=True)
+                result = future.result()
+            except Exception as exc:
+                result = {"ok": False, "error": str(exc)}
+            if not result.get("ok"):
+                errors.append(f"{node_id}/{sn}: {result.get('error') or 'track failed'}")
+                continue
+            group = grouped.setdefault(sn, {"aircraft": [], "operator": []})
+            for kind in group:
+                group[kind].append(result["tracks"][kind])
+    aggregated = _merge_rows_by_sn(raw_rows)
+    for item in aggregated:
+        group = grouped.get(item.get("sn"))
+        if group is not None:
+            item["tracks"] = {kind: _merge_track_points(parts) for kind, parts in group.items()}
+            item["track"] = item["tracks"]["aircraft"]
+            item["track_count"] = len(item["track"])
+            item["operator_track_count"] = len(item["tracks"]["operator"])
     payload = {
-        "ok": True,
+        "ok": not errors,
+        "error": "；".join(errors[:5]) if errors else None,
         "version": APP_VERSION,
         "cached": False,
         "cache_ttl_hours": ttl_hours,
@@ -727,7 +768,8 @@ def aggregate_history(store: ConfigStore, *, force: bool = False) -> dict[str, A
         "count": len(aggregated),
         "aggregate_count": len([x for x in aggregated if x.get("viewer_aggregate_mode")]),
     }
-    store.set_cache_payload("history.aggregate", payload, ttl_hours)
+    if not errors:
+        store.set_cache_payload("history.aggregate", payload, ttl_hours, generation=generation)
     return payload
 
 

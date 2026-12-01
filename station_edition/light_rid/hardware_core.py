@@ -487,6 +487,7 @@ def _lookup_oui_vendor(mac: str | None) -> str:
     return "未知"
 
 def _ap_trim_locked(now_wall: float | None = None) -> None:
+    global ap_list_seq
     now_wall = float(now_wall or time.time())
     if len(ap_table) <= max(80, int(AP_CFG.get("list_max") or AP_LIST_MAX_DEFAULT) * 2):
         # Still prune very old entries to keep the table "realtime".
@@ -494,12 +495,15 @@ def _ap_trim_locked(now_wall: float | None = None) -> None:
                    if (now_wall - float(e.get("last_seen_wall_ts") or now_wall)) > (AP_STALE_TIMEOUT * 3)]
         for mac in victims:
             ap_table.pop(mac, None)
+        if victims:
+            ap_list_seq += 1
         return
     items = sorted(ap_table.items(), key=lambda kv: kv[1].get("last_seen_wall_ts", 0.0), reverse=True)
     keep = {mac for mac, _ in items[:max(80, int(AP_CFG.get("list_max") or AP_LIST_MAX_DEFAULT) * 2)]}
     for mac in list(ap_table.keys()):
         if mac not in keep:
             ap_table.pop(mac, None)
+    ap_list_seq += 1
 
 def _ap_touch(mac: str, ssid: str | None, rssi: int | None, ch: int | None, subtype: str) -> None:
     global ap_list_seq
@@ -544,12 +548,14 @@ def _ap_touch(mac: str, ssid: str | None, rssi: int | None, ch: int | None, subt
         _ap_trim_locked(now_wall)
         ap_list_seq += 1
 
-def _ap_snapshot() -> tuple[list[dict], int, int]:
+def _ap_snapshot(known_seq: int | None = None) -> tuple[list[dict], int, int]:
     now_wall = time.time()
     with ap_lock:
         _ap_trim_locked(now_wall)
-        items = list(ap_table.values())
         seq = ap_list_seq
+        if seq == known_seq:
+            return [], seq, len(ap_table)
+        items = [dict(entry) for entry in ap_table.values()]
     rows: list[dict] = []
     for e in items:
         mac = str(e.get("mac") or "")

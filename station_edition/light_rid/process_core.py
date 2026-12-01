@@ -1912,8 +1912,10 @@ def state_update(src_mac: str, decoded: dict, rssi: int | None,
         if scan_type_key == "rid":
             if not _rid_target_sn_valid(sn):
                 return
-            if existing_entry is None and not _rid_realtime_candidate_valid(rid_coord_ok):
+            if (not existing_entry or existing_entry.get("_simulation")) and not _rid_realtime_candidate_valid(rid_coord_ok):
                 return
+        if existing_entry and existing_entry.get("_simulation"):
+            del state_table[existing_entry["sn"]]
         # MAC -> SN migration
         if sn != mac_key and mac_key in state_table and sn not in state_table:
             state_table[sn] = state_table.pop(mac_key)
@@ -2780,10 +2782,6 @@ def _state_snapshot(lightweight: bool = False, *, known_logs_seq: int | None = N
         drones.sort(key=lambda d: (d["lost"], d.get("archived", False), d["age"], d["sn"]))
         map_drones = [d for d in drones if not d.get("archived")]
     sniff_meta = _sniff_health_meta(now, now_wall)
-    if simulation_scan_pause_event.is_set():
-        sniff_meta = dict(sniff_meta)
-        sniff_meta["state"] = "paused"
-        sniff_meta["msg"] = "真实模拟发射中，扫描暂时停止；结束模拟后自动恢复"
     basic_cfg = APP_CONFIG.get("basic") if isinstance(APP_CONFIG, dict) else {}
     if not isinstance(basic_cfg, dict):
         basic_cfg = {}

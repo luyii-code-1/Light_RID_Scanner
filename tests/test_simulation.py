@@ -1,4 +1,7 @@
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from station_edition.light_rid.runtime import create_runtime_context, load_namespace
 
@@ -25,7 +28,6 @@ class SimulationTests(unittest.TestCase):
 
     def tearDown(self):
         self.ns["simulation_stop"]()
-        self.assertFalse(self.ns["simulation_scan_pause_event"].is_set())
         self.ns["state_table"].clear()
         self.ns["history_table"].clear()
 
@@ -82,81 +84,48 @@ class SimulationTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("not configured", result["error"])
 
-    def test_network_transport_requires_configured_scan_interface(self):
-        self.ns["APP_CONFIG"] = {"basic": {}}
-        result = self.ns["simulation_start"]({"center_lat": 30.0, "center_lon": 121.0})
-        self.assertFalse(result["ok"])
-        self.assertIn("scan interface", result["error"])
-
-    def test_network_transport_reports_scapy_unavailable(self):
-        original_available = self.ns["SCAPY_AVAILABLE"]
-        original_safe_iface = self.ns.get("_hw_safe_iface")
-        try:
-            self.ns["APP_CONFIG"] = {"basic": {"iface": "wlan0"}}
-            self.ns["_hw_safe_iface"] = lambda iface: iface
-            self.ns["SCAPY_AVAILABLE"] = False
-            result = self.ns["simulation_start"]({"center_lat": 30.0, "center_lon": 121.0})
-        finally:
-            self.ns["SCAPY_AVAILABLE"] = original_available
-            if original_safe_iface is None:
-                self.ns.pop("_hw_safe_iface", None)
-            else:
-                self.ns["_hw_safe_iface"] = original_safe_iface
-        self.assertFalse(result["ok"])
-        self.assertIn("requires scapy", result["error"])
-
-    def test_network_transport_reaches_transmitter(self):
-        original_transmit = self.ns["_simulation_transmit"]
-        original_safe_iface = self.ns.get("_hw_safe_iface")
-        calls = []
-        try:
-            self.ns["APP_CONFIG"] = {"basic": {"iface": "wlan0"}}
-            self.ns["_hw_safe_iface"] = lambda iface: iface
-            self.ns["_simulation_transmit"] = lambda targets, iface: calls.append((len(targets), iface)) or True
+    def test_default_transport_uses_memory_with_capture_running(self):
+        with patch.dict(self.ns, {"_sniff_health_meta": lambda *args: {"state": "ok", "msg": "receiving"}}):
             result = self.ns["simulation_start"]({
-                "transport": "network",
-                "count": 2,
-                "center_lat": 30.0,
-                "center_lon": 121.0,
+                "center_lat": 30.0, "center_lon": 121.0, "pattern": "line", "speed_mps": 0,
             })
-            status = self.ns["simulation_status"]()
+            self.assertTrue(result["ok"])
+            self.assertEqual("memory", result["options"]["transport"])
             snapshot = self.ns["_state_snapshot"](lightweight=True)
-            rows = [
-                row for row in snapshot["drones"]
-                if row.get("capture_type") == "simulation"
-            ]
-            stopped = self.ns["simulation_stop"]()
-        finally:
-            self.ns["_simulation_transmit"] = original_transmit
-            if original_safe_iface is None:
-                self.ns.pop("_hw_safe_iface", None)
-            else:
-                self.ns["_hw_safe_iface"] = original_safe_iface
-        self.assertTrue(result["ok"])
-        self.assertIn((2, "wlan0"), calls)
-        self.assertTrue(status["scan_paused"])
-        self.assertEqual(2, len(rows))
-        self.assertEqual("paused", snapshot["meta"]["sniff_state"])
-        self.assertTrue(stopped["ok"])
+            self.assertEqual("ok", snapshot["meta"]["sniff_state"])
+            self.assertEqual(3, len(snapshot["drones"]))
 
-    def test_network_payload_encodes_simulated_coordinates(self):
-        entry = {
-            "sn": "SIM00010000000000001",
-            "lat": 31.25,
-            "lon": 121.5,
-            "alt": 120.0,
-            "speed": 12.0,
-            "vspeed": 0.0,
-            "pilot_lat": 31.2,
-            "pilot_lon": 121.4,
+    def test_unsupported_transport_keeps_active_scenario(self):
+        current = self._start_memory({"count": 1})
+        for value in ("network", "invalid"):
+            with self.subTest(value=value):
+                result = self.ns["simulation_start"]({"transport": value})
+                self.assertFalse(result["ok"])
+                self.assertIn("memory", result["error"])
+                self.assertEqual(current["targets"], self.ns["simulation_status"]()["targets"])
+
+    def test_received_target_supersedes_simulated_target_with_same_serial(self):
+        simulated = self._start_memory({"count": 1})
+        sn = simulated["targets"][0]
+        decoded = {
+            "basic_id": {"uas_id": sn, "id_type": "Serial"},
+            "location": {"lat": 30.25, "lon": 121.25, "alt_geodetic": 20},
         }
-        messages = self.ns["_simulation_odid_messages"](entry)
-        decoded_location = self.ns["decode_location"](messages[1])
-        decoded_system = self.ns["decode_system"](messages[2])
-        self.assertAlmostEqual(31.25, decoded_location["lat"], places=6)
-        self.assertAlmostEqual(121.5, decoded_location["lon"], places=6)
-        self.assertAlmostEqual(31.2, decoded_system["pilot_lat"], places=6)
-        self.assertAlmostEqual(121.4, decoded_system["pilot_lon"], places=6)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(self.ns, {
+            "HISTORY_STORE_PATH": str(Path(tmp) / "history.db"),
+            "queue_online_notification": lambda *args, **kwargs: None,
+            "queue_zone_alarm_notification": lambda *args, **kwargs: None,
+            "_fmt": lambda value, *args: str(value),
+        }):
+            try:
+                self.ns["state_update"]("02:00:00:00:00:01", decoded, -42, 6, False, 123)
+                self.ns["simulation_stop"]()
+                live = self.ns["state_table"][sn]
+                self.assertFalse(live.get("_simulation"))
+                self.assertEqual(1, live["pkt_count"])
+                self.assertEqual([30.25], [p["lat"] for p in self.ns["history_table"][sn]["track"]])
+            finally:
+                self.ns["_history_db_close_locked"]()
 
 
 if __name__ == "__main__":

@@ -6779,11 +6779,10 @@ _MAIN_PAGE_PATCH_JS = r"""
     modal.setAttribute('aria-hidden', 'true');
     modal.innerHTML =
       '<section class="simulation-card" role="dialog" aria-modal="true" aria-labelledby="simulation-heading">'+
-      ' <div class="simulation-head"><div class="simulation-title"><strong id="simulation-heading">模拟目标</strong><span>生成仅驻留内存的测试目标，不写入历史记录</span></div><button class="icon-btn" id="simulation-close" type="button" aria-label="关闭">×</button></div>'+
+      ' <div class="simulation-head"><div class="simulation-title"><strong id="simulation-heading">模拟目标</strong><span>在基站内存中生成测试目标，显示在实时列表和地图上。</span></div><button class="icon-btn" id="simulation-close" type="button" aria-label="关闭">×</button></div>'+
       ' <div class="simulation-body">'+
       '  <div class="simulation-status" id="simulation-status"><span>状态</span><strong>正在读取…</strong></div>'+
       '  <div class="simulation-grid">'+
-      '   <div class="simulation-field"><label for="simulation-transport">发送方式</label><select id="simulation-transport"><option value="network">通过配置的扫描网卡发射</option><option value="memory">仅内存演示</option></select></div>'+
       '   <div class="simulation-field"><label for="simulation-count">目标数量</label><input id="simulation-count" type="number" min="1" max="100" step="1" value="3"></div>'+
       '   <div class="simulation-field"><label for="simulation-pattern">运动模式</label><select id="simulation-pattern"><option value="circle">环绕飞行</option><option value="line">直线往返</option><option value="stationary">定点悬停</option></select></div>'+
       '   <div class="simulation-field"><label for="simulation-lat">中心纬度</label><input id="simulation-lat" type="number" min="-90" max="90" step="0.000001"></div>'+
@@ -6793,7 +6792,7 @@ _MAIN_PAGE_PATCH_JS = r"""
       '   <div class="simulation-field"><label for="simulation-altitude">高度（米）</label><input id="simulation-altitude" type="number" min="-500" max="10000" step="1" value="120"></div>'+
       '   <div class="simulation-field"><label for="simulation-duration">自动停止（秒，0 为不限）</label><input id="simulation-duration" type="number" min="0" max="86400" step="10" value="0"></div>'+
       '  </div>'+
-      '  <div class="simulation-note">开始新场景会替换当前模拟场景。模拟目标使用独立标识和轨迹来源，可与真实目标同时显示；停止后立即从实时列表移除。</div>'+
+      '  <div class="simulation-note">开始新场景会替换当前模拟场景。停止模拟会清除本场景的测试目标。</div>'+
       '  <div class="simulation-actions"><button class="btn-mini warn" id="simulation-stop" type="button">停止并清除</button><button class="btn-mini primary" id="simulation-start" type="button">开始模拟</button></div>'+
       ' </div>'+
       '</section>';
@@ -6817,11 +6816,6 @@ _MAIN_PAGE_PATCH_JS = r"""
     if(error) strong.textContent = String(error);
     else if(running) strong.textContent = String(data.count || 0) + ' 个目标 · 已运行 ' + Math.round(Number(data.elapsed_sec || 0)) + ' 秒';
     else strong.textContent = '未运行';
-    if(running){
-      var tx = data.transmit || {};
-      var mode = data.options && data.options.transport === 'memory' ? '仅内存' : ('网卡 ' + String(tx.iface || (data.options || {}).iface || '-') + (data.scan_paused ? ' · 扫描暂时停止' : ''));
-      strong.textContent = String(data.count || 0) + ' 个目标 · ' + mode + ' · 已发 ' + String(tx.sent || 0) + ' · 失败 ' + String(tx.failed || 0) + (tx.last_error ? ' · ' + String(tx.last_error) : '');
-    }
   }
   async function refreshSimulationStatus(){
     try{
@@ -6829,7 +6823,6 @@ _MAIN_PAGE_PATCH_JS = r"""
       setSimulationStatus(data);
       var options = data && data.options;
       if(options && data.running){
-        if(qs('simulation-transport')) qs('simulation-transport').value = options.transport || 'network';
         if(qs('simulation-count')) qs('simulation-count').value = options.count;
         if(qs('simulation-pattern')) qs('simulation-pattern').value = options.pattern;
         if(qs('simulation-lat')) qs('simulation-lat').value = options.center_lat;
@@ -6856,7 +6849,7 @@ _MAIN_PAGE_PATCH_JS = r"""
     setSimulationStatus(null, '正在启动…');
     try{
       var data = await postJson('/api/simulation/start', {
-        transport:String(qs('simulation-transport').value || 'network'),
+        transport:'memory',
         count:Number(qs('simulation-count').value || 3),
         pattern:String(qs('simulation-pattern').value || 'circle'),
         center_lat:qs('simulation-lat').value === '' ? null : Number(qs('simulation-lat').value),
@@ -6912,6 +6905,7 @@ _MAIN_PAGE_PATCH_JS = r"""
         {id:'btn-logs', text:'日志', href:'/logs'},
         {id:'btn-diagnostic', text:'诊断'}
       ].forEach(function(item){
+        if(item.id === 'btn-simulation' && document.body.classList.contains('viewer-mode')) return;
         var b = document.createElement('button');
         b.id = item.id;
         b.className = 'btn-mini header-link-btn';

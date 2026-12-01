@@ -9,11 +9,9 @@ SIMULATION_MAX_TARGETS = 100
 SIMULATION_TICK_SEC = 1.0
 _simulation_lock = Lock()
 _simulation_targets: dict[str, dict] = {}
-_simulation_thread = None
 _simulation_generation = 0
 _simulation_started_wall_ts = None
 _simulation_options: dict = {}
-_simulation_tx_stats: dict = {}
 
 
 def _simulation_number(value, default: float, low: float, high: float) -> float:
@@ -40,60 +38,6 @@ def _simulation_center(body: dict) -> tuple[float, float]:
     lat = _simulation_number(lat_value, 0.0, -90.0, 90.0)
     lon = _simulation_number(lon_value, 0.0, -180.0, 180.0)
     return lat, lon
-
-
-def _simulation_iface() -> str:
-    basic = APP_CONFIG.get("basic") if isinstance(APP_CONFIG, dict) else {}
-    iface = str((basic or {}).get("iface") or "").strip()
-    return str(_hw_safe_iface(iface) or "") if iface else ""
-
-
-def _simulation_odid_messages(entry: dict) -> list[bytes]:
-    """Encode a target as standard 25-byte OpenDroneID messages."""
-    sn = str(entry.get("sn") or "")[:20].encode("ascii", errors="ignore").ljust(20, b"\x00")
-    basic = bytearray(ODID_MSG_SIZE)
-    basic[0], basic[1], basic[2:22] = MSG_TYPE_BASIC_ID << 4, 1, sn
-    location = bytearray(ODID_MSG_SIZE)
-    location[0] = MSG_TYPE_LOCATION << 4
-    location[3] = int(round(max(0.0, min(63.75, float(entry.get("speed") or 0.0))) / 0.25))
-    struct.pack_into("<b", location, 4, int(round(max(-62.0, min(62.0, float(entry.get("vspeed") or 0.0))) / 0.5)))
-    struct.pack_into("<i", location, 5, int(round(float(entry["lat"]) * 1e7)))
-    struct.pack_into("<i", location, 9, int(round(float(entry["lon"]) * 1e7)))
-    altitude = max(1, min(0xFFFF, int(round((float(entry.get("alt") or 0.0) + 1000.0) / 0.5))))
-    struct.pack_into("<H", location, 13, altitude)
-    struct.pack_into("<H", location, 15, altitude)
-    system = bytearray(ODID_MSG_SIZE)
-    system[0], system[1] = MSG_TYPE_SYSTEM << 4, 3
-    struct.pack_into("<i", system, 2, int(round(float(entry["pilot_lat"]) * 1e7)))
-    struct.pack_into("<i", system, 6, int(round(float(entry["pilot_lon"]) * 1e7)))
-    return [bytes(basic), bytes(location), bytes(system)]
-
-
-def _simulation_wifi_frame(entry: dict):
-    src = str(entry.get("src_mac") or "02:53:49:4d:00:01")
-    frame = RadioTap() / Dot11(type=0, subtype=8, addr1="ff:ff:ff:ff:ff:ff", addr2=src, addr3=src)
-    frame = frame / Dot11Beacon(cap="ESS") / Dot11Elt(ID="SSID", info=str(entry.get("ssid") or "RID-SIM"))
-    for message in _simulation_odid_messages(entry):
-        frame = frame / Dot11Elt(ID=221, info=ODID_OUI + b"\x00" + message)
-    return frame
-
-
-def _simulation_transmit(targets: list[dict], iface: str) -> bool:
-    try:
-        sender = conf.L2socket(iface=iface)
-        try:
-            for target in targets:
-                sender.send(_simulation_wifi_frame(target["entry"]))
-                _simulation_tx_stats["sent"] = int(_simulation_tx_stats.get("sent") or 0) + 1
-            _simulation_tx_stats["last_error"] = ""
-        finally:
-            sender.close()
-        return True
-    except Exception as exc:
-        _simulation_tx_stats["failed"] = int(_simulation_tx_stats.get("failed") or 0) + len(targets)
-        _simulation_tx_stats["last_error"] = str(exc)
-        _log(f"[WARN] simulation transmit failed on {iface}: {exc}")
-        return False
 
 
 def _simulation_offset(center_lat: float, center_lon: float, north_m: float, east_m: float) -> tuple[float, float]:
@@ -178,19 +122,16 @@ def _simulation_update_target(target: dict, options: dict, elapsed: float, now: 
     speed = float(options["speed_mps"])
     pattern = str(options["pattern"])
     phase = float(target["phase"])
-    if pattern == "stationary" or speed <= 0.0:
-        angle = phase
-    elif pattern == "line":
+    if pattern == "line":
         travel = ((elapsed * speed + target["index"] * radius / max(1, options["count"])) % max(1.0, radius * 4.0)) - radius * 2.0
         angle = phase
         north_m = math.cos(angle) * travel
         east_m = math.sin(angle) * travel
         lat, lon = _simulation_offset(options["center_lat"], options["center_lon"], north_m, east_m)
-        heading = (math.degrees(angle) + (0.0 if target["direction"] > 0 else 180.0)) % 360.0
+        heading = math.degrees(angle) % 360.0
     else:
-        angular_speed = speed / max(10.0, radius)
+        angular_speed = 0.0 if pattern == "stationary" else speed / max(10.0, radius)
         angle = phase + target["direction"] * elapsed * angular_speed
-    if pattern != "line":
         north_m = math.cos(angle) * radius
         east_m = math.sin(angle) * radius
         lat, lon = _simulation_offset(options["center_lat"], options["center_lon"], north_m, east_m)
@@ -232,41 +173,53 @@ def _simulation_update_target(target: dict, options: dict, elapsed: float, now: 
         tracks = _empty_track_store()
     _track_store_append_sample(tracks, sample)
     entry["tracks"] = tracks
-    entry["track"] = _track_store_primary(tracks, "aircraft")
+    entry["track"] = _track_primary_points(tracks["aircraft"], "aircraft")
     entry["track_updated_wall_ts"] = now_wall
 
 
-def _simulation_loop(generation: int) -> None:
+def _clear_simulation_locked() -> int:
+    global _simulation_generation, _simulation_started_wall_ts, _simulation_options
+    with state_lock:
+        for sn, target in _simulation_targets.items():
+            if state_table.get(sn) is target["entry"]:
+                del state_table[sn]
+    removed = len(_simulation_targets)
+    _simulation_targets.clear()
+    _simulation_generation += 1
+    _simulation_started_wall_ts = None
+    _simulation_options = {}
+    return removed
+
+
+def _simulation_loop(generation: int, started: float) -> None:
     while True:
-        with _simulation_lock:
-            if generation != _simulation_generation or not _simulation_targets:
-                return
-            targets = list(_simulation_targets.values())
-            options = dict(_simulation_options)
-            started = float(_simulation_started_wall_ts or time.time())
-        now = time.monotonic()
-        now_wall = time.time()
-        elapsed = max(0.0, now_wall - started)
-        duration = float(options.get("duration_sec") or 0.0)
-        if duration > 0.0 and elapsed >= duration:
-            simulation_stop()
-            return
+        time.sleep(SIMULATION_TICK_SEC)
         with _simulation_lock:
             if generation != _simulation_generation:
                 return
+            now, now_wall = time.monotonic(), time.time()
+            elapsed = now - started
+            duration = _simulation_options["duration_sec"]
+            if duration and elapsed >= duration:
+                _clear_simulation_locked()
+                return
             with state_lock:
-                for target in targets:
-                    _simulation_update_target(target, options, elapsed, now, now_wall)
-                    state_table[target["entry"]["sn"]] = target["entry"]
-            if options.get("transport") == "network":
-                _simulation_transmit(targets, str(options.get("iface") or ""))
-        time.sleep(SIMULATION_TICK_SEC)
+                for sn, target in list(_simulation_targets.items()):
+                    if state_table.get(sn) is target["entry"]:
+                        _simulation_update_target(target, _simulation_options, elapsed, now, now_wall)
+                    else:
+                        del _simulation_targets[sn]
+            if not _simulation_targets:
+                _clear_simulation_locked()
+                return
 
 
 def simulation_start(body: dict | None = None) -> dict:
     """Start or replace the active simulation scenario."""
-    global _simulation_generation, _simulation_started_wall_ts, _simulation_options, _simulation_thread, _simulation_tx_stats
+    global _simulation_started_wall_ts, _simulation_options
     body = body if isinstance(body, dict) else {}
+    if str(body.get("transport") or "memory").strip().lower() != "memory":
+        return {"ok": False, "error": "simulation transport must be memory"}
     try:
         count = int(body.get("count") or 3)
     except (TypeError, ValueError):
@@ -280,14 +233,6 @@ def simulation_start(body: dict | None = None) -> dict:
         center_lat, center_lon = _simulation_center(body)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
-    transport = str(body.get("transport") or "network").strip().lower()
-    if transport not in ("network", "memory"):
-        return {"ok": False, "error": "transport must be network or memory"}
-    iface = _simulation_iface() if transport == "network" else ""
-    if transport == "network" and not iface:
-        return {"ok": False, "error": "no configured scan interface"}
-    if transport == "network" and not SCAPY_AVAILABLE:
-        return {"ok": False, "error": "network simulation requires scapy"}
     options = {
         "count": count,
         "pattern": pattern,
@@ -297,56 +242,35 @@ def simulation_start(body: dict | None = None) -> dict:
         "speed_mps": _simulation_number(body.get("speed_mps"), 12.0, 0.0, 100.0),
         "altitude_m": _simulation_number(body.get("altitude_m"), 120.0, -500.0, 10000.0),
         "duration_sec": _simulation_number(body.get("duration_sec"), 0.0, 0.0, 86400.0),
-        "transport": transport,
-        "iface": iface,
+        "transport": "memory",
     }
-    simulation_stop()
     now, now_wall = time.monotonic(), time.time()
     with _simulation_lock:
-        _simulation_generation += 1
+        _clear_simulation_locked()
         generation = _simulation_generation
         _simulation_started_wall_ts = now_wall
         _simulation_options = options
-        _simulation_tx_stats = {"iface": iface, "sent": 0, "failed": 0, "last_error": ""}
-        for index in range(count):
-            sn = _simulation_sn(index + 1, generation)
-            _simulation_targets[sn] = _simulation_entry(sn, index, options, now, now_wall)
-        targets = list(_simulation_targets.values())
-    with state_lock:
-        for target in targets:
-            _simulation_update_target(target, options, 0.0, now, now_wall)
-            state_table[target["entry"]["sn"]] = target["entry"]
-    if transport == "network":
-        simulation_scan_pause_event.set()
-        if not _simulation_transmit(targets, iface):
-            error = str(_simulation_tx_stats.get("last_error") or "network transmit failed")
-            simulation_stop()
-            return {"ok": False, "error": f"failed to transmit on {iface}: {error}"}
-    _simulation_thread = Thread(target=_simulation_loop, args=(generation,), daemon=True, name="rid-simulation")
-    _simulation_thread.start()
+        with state_lock:
+            serial = 0
+            for index in range(count):
+                while True:
+                    serial += 1
+                    sn = _simulation_sn(serial, generation)
+                    if sn not in state_table and sn not in history_table:
+                        break
+                target = _simulation_entry(sn, index, options, now, now_wall)
+                _simulation_update_target(target, options, 0.0, now, now_wall)
+                _simulation_targets[sn] = target
+                state_table[sn] = target["entry"]
+        Thread(target=_simulation_loop, args=(generation, now), daemon=True, name="rid-simulation").start()
     return simulation_status()
 
 
 def simulation_stop() -> dict:
     """Stop simulation and remove all ephemeral targets from the live table."""
-    global _simulation_generation, _simulation_started_wall_ts, _simulation_options, _simulation_tx_stats
     with _simulation_lock:
-        sn_list = list(_simulation_targets)
-        _simulation_targets.clear()
-        _simulation_generation += 1
-        _simulation_started_wall_ts = None
-        _simulation_options = {}
-        _simulation_tx_stats = {}
-        simulation_scan_pause_event.clear()
-    with state_lock:
-        for sn in sn_list:
-            entry = state_table.get(sn)
-            if isinstance(entry, dict) and entry.get("_simulation"):
-                state_table.pop(sn, None)
-            hist = history_table.get(sn)
-            if isinstance(hist, dict) and hist.get("_simulation"):
-                history_table.pop(sn, None)
-    return {"ok": True, "running": False, "count": 0, "removed": len(sn_list), "targets": []}
+        removed = _clear_simulation_locked()
+    return {"ok": True, "running": False, "count": 0, "removed": removed, "targets": []}
 
 
 def simulation_status() -> dict:
@@ -361,8 +285,6 @@ def simulation_status() -> dict:
         "count": len(targets),
         "started_at": _fmt_wall_ts(started),
         "elapsed_sec": round(max(0.0, now_wall - started), 1) if started else 0.0,
-        "scan_paused": bool(targets) and simulation_scan_pause_event.is_set(),
         "options": options,
-        "transmit": dict(_simulation_tx_stats),
         "targets": [target["entry"]["sn"] for target in targets],
     }

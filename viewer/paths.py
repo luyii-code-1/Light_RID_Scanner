@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 APP_NAME = "Light RID Node Center"
-APP_VERSION = "0.1.0"
+APP_VERSION = "2.7.5"
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 4700
 

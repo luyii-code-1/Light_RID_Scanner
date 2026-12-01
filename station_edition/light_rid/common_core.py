@@ -138,7 +138,7 @@ HISTORY_SAVE_INTERVAL = 5.0
 HTTP_JSON_MAX_BYTES = 1024 * 1024
 API_NAME = "Light RID Scanner API"
 API_VERSION = "v1"
-APP_RELEASE_VERSION = "2.4.6"
+APP_RELEASE_VERSION = "2.7.5"
 APP_HTTP_USER_AGENT = f"LightRIDScanner/{APP_RELEASE_VERSION}"
 APP_SERVER_HEADER = f"LightRID/{APP_RELEASE_VERSION}"
 BUILD_INFO_FILE = "rid_build_info.json"
@@ -258,9 +258,6 @@ state_table: dict[str, dict] = {}
 # Web side history cache: keep all seen drones after live-state purge.
 history_table: dict[str, dict] = {}
 state_lock = Lock()
-# A real radio simulation owns the configured scan interface while it transmits.
-# Keep packet capture alive, but pause parsing until the simulation stops.
-simulation_scan_pause_event = threading.Event()
 
 log_buf:  deque[str] = deque(maxlen=LOG_BUF_SIZE)   # Normal logs (LOST/INFO/etc.)
 scan_buf: deque[str] = deque(maxlen=LOG_BUF_SIZE)   # Full scan logs (with debug frame info)
